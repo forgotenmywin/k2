@@ -1,4 +1,4 @@
-name: Linux MCP Server (No Token)
+name: Linux MCP Server (Quick Tunnel, No Token)
 
 on:
   workflow_dispatch:
@@ -14,7 +14,6 @@ jobs:
   serve:
     runs-on: ubuntu-latest
     timeout-minutes: 350
-
     env:
       PYTHONUNBUFFERED: "1"
 
@@ -27,14 +26,14 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install MCP dependencies
+      - name: Install MCP dependency
         shell: bash
         run: |
           set -euo pipefail
           python -m pip install --upgrade pip
           python -m pip install "mcp==1.30.0"
 
-      - name: Install cloudflared and DNS tools
+      - name: Install cloudflared
         shell: bash
         run: |
           set -euo pipefail
@@ -44,8 +43,9 @@ jobs:
           echo "deb [signed-by=/usr/share/keyrings/cloudflare-main.gpg] https://pkg.cloudflare.com/cloudflared any main" \
             | sudo tee /etc/apt/sources.list.d/cloudflared.list >/dev/null
           sudo apt-get update
-          sudo apt-get install -y cloudflared dnsutils
+          sudo apt-get install -y cloudflared curl ca-certificates
           cloudflared --version
+          curl --version
 
       - name: Start Linux MCP server
         shell: bash
@@ -59,7 +59,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
           cat > /tmp/mcp-initialize.json <<'JSON'
           {
             "jsonrpc": "2.0",
@@ -69,14 +68,14 @@ jobs:
               "protocolVersion": "2025-03-26",
               "capabilities": {},
               "clientInfo": {
-                "name": "github-actions-healthcheck",
+                "name": "github-actions-local-healthcheck",
                 "version": "1.0.0"
               }
             }
           }
           JSON
 
-          passed=0
+          local_ok=0
           for attempt in $(seq 1 30); do
             code="$(curl --silent --show-error \
               --connect-timeout 2 --max-time 8 \
@@ -85,25 +84,27 @@ jobs:
               -H 'Content-Type: application/json' \
               -H 'Accept: application/json, text/event-stream' \
               --data-binary @/tmp/mcp-initialize.json \
-              http://127.0.0.1:8000/mcp 2>/dev/null || true)"
+              http://127.0.0.1:8000/mcp 2>/tmp/mcp-local-curl.err || true)"
 
             if [[ "$code" == "200" ]] && grep -Eq '"serverInfo"|"protocolVersion"' /tmp/mcp-local-response.txt; then
-              echo "Local MCP initialize: PASS (HTTP 200, JSON response)"
-              passed=1
+              echo "Local MCP initialize: PASS (HTTP 200)"
+              local_ok=1
               break
             fi
             sleep 1
           done
 
-          if [[ "$passed" != "1" ]]; then
+          if [[ "$local_ok" != "1" ]]; then
             echo "Local MCP initialize failed. MCP log:"
             tail -n 100 mcp.log || true
-            echo "Response body:"
+            echo "curl error:"
+            cat /tmp/mcp-local-curl.err 2>/dev/null || true
+            echo "response:"
             cat /tmp/mcp-local-response.txt 2>/dev/null || true
             exit 1
           fi
 
-      - name: Start and verify Cloudflare Quick Tunnel (no account or token)
+      - name: Start Quick Tunnel and verify public MCP
         id: tunnel
         shell: bash
         run: |
@@ -125,114 +126,143 @@ jobs:
           }
           JSON
 
-          success=0
-          for tunnel_attempt in 1 2 3 4; do
-            echo "Starting Quick Tunnel attempt ${tunnel_attempt}/4..."
-            : > cloudflared.log
+          : > cloudflared.log
+          nohup cloudflared tunnel --no-autoupdate --protocol http2 \
+            --url http://127.0.0.1:8000 > cloudflared.log 2>&1 &
+          tunnel_pid=$!
+          echo "$tunnel_pid" > cloudflared.pid
 
-            nohup cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8000 \
-              > cloudflared.log 2>&1 &
-            tunnel_pid=$!
-            echo "$tunnel_pid" > cloudflared.pid
+          # Wait for cloudflared to print the temporary hostname.
+          tunnel_url=""
+          url_deadline=$((SECONDS + 90))
+          while (( SECONDS < url_deadline )); do
+            tunnel_url="$(grep -Eo 'https://[[:alnum:]-]+\.trycloudflare\.com' cloudflared.log | head -n 1 || true)"
+            if [[ -n "$tunnel_url" ]]; then
+              break
+            fi
+            if ! kill -0 "$tunnel_pid" 2>/dev/null; then
+              break
+            fi
+            sleep 2
+          done
 
-            tunnel_url=""
-            for i in $(seq 1 30); do
-              tunnel_url="$(grep -Eo 'https://[[:alnum:]-]+\.trycloudflare\.com' cloudflared.log | head -n 1 || true)"
-              if [[ -n "$tunnel_url" ]]; then
-                break
-              fi
-              if ! kill -0 "$tunnel_pid" 2>/dev/null; then
-                break
-              fi
-              sleep 2
-            done
+          if [[ -z "$tunnel_url" ]]; then
+            echo "cloudflared did not provide a Quick Tunnel URL. Log:"
+            tail -n 120 cloudflared.log || true
+            exit 1
+          fi
 
-            if [[ -z "$tunnel_url" ]]; then
-              echo "Could not obtain a Quick Tunnel URL. cloudflared log:"
-              tail -n 80 cloudflared.log || true
-              kill "$tunnel_pid" 2>/dev/null || true
-              wait "$tunnel_pid" 2>/dev/null || true
-              sleep 3
-              continue
+          tunnel_host="${tunnel_url#https://}"
+          mcp_url="${tunnel_url}/mcp"
+          echo "Quick Tunnel hostname: ${tunnel_host}"
+
+          # Do not test public DNS before the connector has actually registered.
+          echo "Waiting for Cloudflare tunnel connection registration..."
+          registered=0
+          register_deadline=$((SECONDS + 120))
+          while (( SECONDS < register_deadline )); do
+            if grep -Eiq 'Registered tunnel connection|connection[[:space:]].*registered' cloudflared.log; then
+              registered=1
+              break
+            fi
+            if ! kill -0 "$tunnel_pid" 2>/dev/null; then
+              break
+            fi
+            sleep 2
+          done
+
+          if [[ "$registered" != "1" ]]; then
+            echo "cloudflared did not confirm a registered edge connection. Log:"
+            tail -n 160 cloudflared.log || true
+            exit 1
+          fi
+
+          echo "Cloudflare edge connection: PASS"
+          echo "Waiting for the public MCP endpoint. The URL may take a little while to become reachable."
+
+          # Test the real HTTPS MCP endpoint instead of relying on 'dig +short'.
+          # If the runner's default DNS resolver cannot resolve the host, retry via DoH.
+          public_ok=0
+          last_code="000"
+          last_curl_error=""
+          public_deadline=$((SECONDS + 300))
+          attempt=0
+
+          while (( SECONDS < public_deadline )); do
+            attempt=$((attempt + 1))
+            : > /tmp/mcp-public-response.txt
+            : > /tmp/mcp-public-curl.err
+
+            last_code="$(curl --silent --show-error \
+              --connect-timeout 4 --max-time 10 \
+              --output /tmp/mcp-public-response.txt \
+              --write-out '%{http_code}' \
+              -H 'Content-Type: application/json' \
+              -H 'Accept: application/json, text/event-stream' \
+              --data-binary @/tmp/mcp-initialize.json \
+              "$mcp_url" 2>/tmp/mcp-public-curl.err || true)"
+            last_curl_error="$(cat /tmp/mcp-public-curl.err 2>/dev/null || true)"
+
+            if [[ "$last_code" == "200" ]] && grep -Eq '"serverInfo"|"protocolVersion"' /tmp/mcp-public-response.txt; then
+              public_ok=1
+              break
             fi
 
-            tunnel_host="${tunnel_url#https://}"
-            mcp_url="${tunnel_url}/mcp"
-            echo "Quick Tunnel URL received: ${tunnel_url}"
-            echo "Waiting for public DNS..."
-
-            dns_ready=0
-            for dns_attempt in $(seq 1 24); do
-              dns_cf="$(dig +time=2 +tries=1 +short "$tunnel_host" @1.1.1.1 2>/dev/null | head -n 1 || true)"
-              dns_google="$(dig +time=2 +tries=1 +short "$tunnel_host" @8.8.8.8 2>/dev/null | head -n 1 || true)"
-              if [[ -n "$dns_cf" || -n "$dns_google" ]]; then
-                echo "Public DNS answer received: ${dns_cf:-$dns_google}"
-                dns_ready=1
-                break
-              fi
-              echo "DNS not ready: ${dns_attempt}/24"
-              sleep 5
-            done
-
-            if [[ "$dns_ready" != "1" ]]; then
-              echo "This Quick Tunnel hostname did not appear in public DNS. Trying a fresh hostname."
-              kill "$tunnel_pid" 2>/dev/null || true
-              wait "$tunnel_pid" 2>/dev/null || true
-              sleep 3
-              continue
-            fi
-
-            echo "Checking public MCP initialize..."
-            for public_attempt in $(seq 1 24); do
-              code="$(curl --silent --show-error \
-                --connect-timeout 5 --max-time 12 \
-                --output /tmp/mcp-public-response.txt \
+            # Use DNS-over-HTTPS only as a fallback for a local resolver failure.
+            if grep -Eqi 'Could not resolve host|Resolving timed out' /tmp/mcp-public-curl.err \
+              && curl --help all 2>/dev/null | grep -q -- '--doh-url'; then
+              : > /tmp/mcp-public-response-doh.txt
+              doh_code="$(curl --silent --show-error \
+                --doh-url https://cloudflare-dns.com/dns-query \
+                --connect-timeout 4 --max-time 10 \
+                --output /tmp/mcp-public-response-doh.txt \
                 --write-out '%{http_code}' \
                 -H 'Content-Type: application/json' \
                 -H 'Accept: application/json, text/event-stream' \
                 --data-binary @/tmp/mcp-initialize.json \
-                "$mcp_url" 2>/dev/null || true)"
-
-              if [[ "$code" == "200" ]] && grep -Eq '"serverInfo"|"protocolVersion"' /tmp/mcp-public-response.txt; then
-                echo "Public MCP initialize: PASS (HTTP 200, JSON response)"
-                echo "Public MCP URL: $mcp_url"
-                echo "MCP_URL=$mcp_url" >> "$GITHUB_ENV"
-                echo "url=$mcp_url" >> "$GITHUB_OUTPUT"
-                success=1
+                "$mcp_url" 2>/tmp/mcp-public-curl-doh.err || true)"
+              if [[ "$doh_code" == "200" ]] && grep -Eq '"serverInfo"|"protocolVersion"' /tmp/mcp-public-response-doh.txt; then
+                cp /tmp/mcp-public-response-doh.txt /tmp/mcp-public-response.txt
+                last_code="$doh_code"
+                public_ok=1
                 break
               fi
-
-              echo "Public endpoint not ready: ${public_attempt}/24 (HTTP ${code:-unknown})"
-              sleep 5
-            done
-
-            if [[ "$success" == "1" ]]; then
-              break
             fi
 
-            echo "Public MCP check failed for this hostname. Starting a fresh Quick Tunnel."
-            kill "$tunnel_pid" 2>/dev/null || true
-            wait "$tunnel_pid" 2>/dev/null || true
-            sleep 3
+            if (( attempt % 5 == 0 )); then
+              echo "Public MCP not ready yet: attempt ${attempt}, HTTP ${last_code:-000}"
+              if [[ -n "$last_curl_error" ]]; then
+                echo "Latest curl diagnostic: ${last_curl_error}"
+              fi
+            fi
+            sleep 5
           done
 
-          if [[ "$success" != "1" ]]; then
-            echo "All Quick Tunnel attempts failed."
+          if [[ "$public_ok" != "1" ]]; then
+            echo "Public MCP check failed after waiting for the endpoint."
+            echo "Hostname: ${tunnel_host}"
+            echo "Last HTTP status: ${last_code:-000}"
+            echo "Last curl error: ${last_curl_error}"
             echo "MCP log:"
             tail -n 100 mcp.log || true
-            echo "Cloudflared log:"
-            tail -n 100 cloudflared.log || true
+            echo "cloudflared log:"
+            tail -n 180 cloudflared.log || true
             echo "Last public response:"
             cat /tmp/mcp-public-response.txt 2>/dev/null || true
             exit 1
           fi
 
+          echo "Public MCP initialize: PASS (HTTP 200, JSON response)"
+          echo "Public MCP URL: ${mcp_url}"
+          echo "MCP_URL=${mcp_url}" >> "$GITHUB_ENV"
+          echo "url=${mcp_url}" >> "$GITHUB_OUTPUT"
+
       - name: Keep MCP online
         shell: bash
         run: |
           set -euo pipefail
-          echo "MCP is online at $MCP_URL"
-          echo "This temporary Quick Tunnel URL changes on the next workflow run."
+          echo "MCP is online at ${MCP_URL}"
+          echo "This no-token Quick Tunnel URL changes on the next workflow run."
           echo "The GitHub-hosted runner is temporary and the job is limited to 350 minutes."
 
           while true; do
@@ -241,12 +271,10 @@ jobs:
               tail -n 100 mcp.log || true
               exit 1
             fi
-
             if ! kill -0 "$(cat cloudflared.pid)" 2>/dev/null; then
               echo "Cloudflare tunnel process stopped. Log:"
-              tail -n 100 cloudflared.log || true
+              tail -n 160 cloudflared.log || true
               exit 1
             fi
-
             sleep 30
           done

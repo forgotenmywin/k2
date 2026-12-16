@@ -4,7 +4,8 @@ name: Linux MCP Server
 on:
   workflow_dispatch:
 
-permissions: {}
+permissions:
+  contents: read
 
 concurrency:
   group: linux-mcp-server
@@ -51,20 +52,23 @@ jobs:
 
           echo $! > mcp.pid
 
-          echo "Waiting for MCP TCP port..."
+          echo "Waiting for MCP..."
 
           READY=0
 
           for i in $(seq 1 60); do
+
             if ! kill -0 "$(cat mcp.pid)" 2>/dev/null; then
               echo "MCP process crashed"
               cat mcp.log
               exit 1
             fi
 
-            if python -c \
-              "import socket; s=socket.create_connection(('127.0.0.1',8000),timeout=2); s.close()" \
-              2>/dev/null; then
+            if python -c "
+          import socket
+          s=socket.create_connection(('127.0.0.1',8000),timeout=2)
+          s.close()
+          " 2>/dev/null; then
               READY=1
               break
             fi
@@ -73,12 +77,12 @@ jobs:
           done
 
           if [ "$READY" -ne 1 ]; then
-            echo "MCP did not start"
+            echo "MCP failed to start"
             cat mcp.log
             exit 1
           fi
 
-          echo "MCP TCP port is ready."
+          echo "MCP TCP port ready."
 
       - name: Start Cloudflare Tunnel
         run: |
@@ -98,6 +102,7 @@ jobs:
           URL=""
 
           for i in $(seq 1 90); do
+
             URL=$(grep -oE \
               'https://[-a-zA-Z0-9]+\.trycloudflare\.com' \
               cloudflared.log | head -n 1 || true)
@@ -107,7 +112,7 @@ jobs:
             fi
 
             if ! kill -0 "$(cat cloudflared.pid)" 2>/dev/null; then
-              echo "Cloudflared process stopped"
+              echo "Cloudflared stopped"
               cat cloudflared.log
               exit 1
             fi
@@ -116,13 +121,12 @@ jobs:
           done
 
           if [ -z "$URL" ]; then
-            echo "Cloudflare hostname was not created"
+            echo "Could not obtain Cloudflare hostname"
             cat cloudflared.log
             exit 1
           fi
 
           echo "MCP_URL=$URL/mcp" >> "$GITHUB_ENV"
-
           echo "Tunnel hostname: $URL"
 
       - name: Verify DNS
@@ -132,31 +136,62 @@ jobs:
           HOST="${MCP_URL#https://}"
           HOST="${HOST%/mcp}"
 
-          echo "Checking DNS for $HOST"
+          echo "Checking hostname: $HOST"
 
           DNS_OK=0
 
-          for i in $(seq 1 60); do
-            if getent ahosts "$HOST" >/dev/null 2>&1; then
+          for i in $(seq 1 30); do
+
+            echo "DNS attempt $i/30"
+
+            CF=$(curl -fsS --max-time 10 \
+              -H "accept: application/dns-json" \
+              "https://cloudflare-dns.com/dns-query?name=${HOST}&type=A" \
+              || true)
+
+            GOOGLE=$(curl -fsS --max-time 10 \
+              "https://dns.google/resolve?name=${HOST}&type=A" \
+              || true)
+
+            CF_STATUS=$(python -c '
+          import json,sys
+          try:
+              print(json.load(sys.stdin).get("Status",-1))
+          except Exception:
+              print(-1)
+          ' <<< "$CF")
+
+            GOOGLE_STATUS=$(python -c '
+          import json,sys
+          try:
+              print(json.load(sys.stdin).get("Status",-1))
+          except Exception:
+              print(-1)
+          ' <<< "$GOOGLE")
+
+            echo "Cloudflare DNS status: $CF_STATUS"
+            echo "Google DNS status: $GOOGLE_STATUS"
+
+            if [ "$CF_STATUS" = "0" ] || [ "$GOOGLE_STATUS" = "0" ]; then
               DNS_OK=1
-              echo "DNS resolution successful"
               break
             fi
 
-            echo "DNS retry $i/60"
-            sleep 3
+            sleep 5
           done
 
           if [ "$DNS_OK" -ne 1 ]; then
-            echo "DNS resolution failed"
+            echo "Public DNS resolution failed."
+            echo "Cloudflare log:"
+            cat cloudflared.log
             exit 1
           fi
+
+          echo "Public DNS resolved successfully."
 
       - name: Verify MCP Protocol
         run: |
           set -e
-
-          echo "Testing MCP initialize request..."
 
           BODY='{
             "jsonrpc": "2.0",
@@ -174,7 +209,10 @@ jobs:
 
           SUCCESS=0
 
+          echo "Testing MCP initialize..."
+
           for i in $(seq 1 20); do
+
             CODE=$(curl -sS \
               --max-time 20 \
               -D /tmp/mcp-headers.txt \
@@ -196,13 +234,15 @@ jobs:
           done
 
           if [ "$SUCCESS" -ne 1 ]; then
-            echo "MCP initialize request failed"
+            echo "MCP initialization failed."
+            echo "Headers:"
             cat /tmp/mcp-headers.txt 2>/dev/null || true
+            echo "Body:"
             cat /tmp/mcp-body.txt 2>/dev/null || true
             exit 1
           fi
 
-          echo "MCP initialize response:"
+          echo "MCP response:"
           cat /tmp/mcp-body.txt
 
           echo ""
@@ -217,6 +257,7 @@ jobs:
           echo "MCP is running."
 
           while true; do
+
             if ! kill -0 "$(cat mcp.pid)" 2>/dev/null; then
               echo "MCP process stopped"
               cat mcp.log
@@ -241,7 +282,7 @@ jobs:
           echo "========== CLOUDFLARED LOG =========="
           cat cloudflared.log 2>/dev/null || true
 
-          echo "========== DNS CONFIG =========="
+          echo "========== SYSTEM DNS =========="
           cat /etc/resolv.conf 2>/dev/null || true
 
           echo "========== DNS TEST =========="

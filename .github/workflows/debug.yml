@@ -1,4 +1,3 @@
-
 name: Linux MCP Server
 
 on:
@@ -7,385 +6,213 @@ on:
 permissions:
   contents: read
 
+# Prevent two workflow runs from starting two MCP servers on the same hostname.
 concurrency:
   group: linux-mcp-server
   cancel-in-progress: true
 
 jobs:
-  linux-mcp:
+  serve:
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    timeout-minutes: 350
+
+    env:
+      PYTHONUNBUFFERED: "1"
+      MCP_HOST: ${{ vars.MCP_HOST }}
 
     steps:
-      - name: Checkout
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Python
+      - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Install MCP
+      - name: Validate configuration
+        shell: bash
+        env:
+          TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
         run: |
+          set -euo pipefail
+
+          if [[ -z "${TUNNEL_TOKEN:-}" ]]; then
+            echo "Missing GitHub secret: CLOUDFLARE_TUNNEL_TOKEN"
+            exit 1
+          fi
+
+          if [[ -z "${MCP_HOST:-}" ]]; then
+            echo "Missing GitHub Actions variable: MCP_HOST"
+            exit 1
+          fi
+
+          if [[ ! "$MCP_HOST" =~ ^[A-Za-z0-9.-]+$ || "$MCP_HOST" != *.* || "$MCP_HOST" == *..* ]]; then
+            echo "MCP_HOST must be a hostname only, for example mcp.example.com"
+            exit 1
+          fi
+
+          if [[ ! -f "linux_mcp.py" ]]; then
+            echo "linux_mcp.py was not found in the repository root."
+            exit 1
+          fi
+
+          echo "MCP_URL=https://${MCP_HOST}/mcp" >> "$GITHUB_ENV"
+          echo "Configuration validated for https://${MCP_HOST}/mcp"
+
+      - name: Install MCP dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
           python -m pip install --upgrade pip
           python -m pip install "mcp==1.30.0"
 
-      - name: Install Cloudflared
+      - name: Install cloudflared
+        shell: bash
         run: |
-          set -e
-
-          curl -fL --retry 5 --retry-all-errors \
-            --connect-timeout 15 \
-            --max-time 120 \
-            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
-            -o cloudflared
-
-          chmod +x cloudflared
-          sudo mv cloudflared /usr/local/bin/cloudflared
-
+          set -euo pipefail
+          sudo mkdir -p --mode=0755 /usr/share/keyrings
+          curl -fsSL https://pkg.cloudflare.com/cloudflare-main.gpg \
+            | sudo tee /usr/share/keyrings/cloudflare-main.gpg >/dev/null
+          echo "deb [signed-by=/usr/share/keyrings/cloudflare-main.gpg] https://pkg.cloudflare.com/cloudflared any main" \
+            | sudo tee /etc/apt/sources.list.d/cloudflared.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y cloudflared
           cloudflared --version
 
-      - name: Start MCP
+      - name: Start Linux MCP server
+        shell: bash
         run: |
-          set -e
-
+          set -euo pipefail
           nohup python -u linux_mcp.py > mcp.log 2>&1 &
-          echo $! > mcp.pid
+          echo "$!" > mcp.pid
 
-          READY=0
-
-          for i in $(seq 1 60); do
-            if ! kill -0 "$(cat mcp.pid)" 2>/dev/null; then
-              echo "MCP process crashed"
-              cat mcp.log
-              exit 1
-            fi
-
-            if python -c "
-          import socket
-          s=socket.create_connection(('127.0.0.1',8000),timeout=2)
-          s.close()
-          " 2>/dev/null; then
-              READY=1
-              break
-            fi
-
-            sleep 2
-          done
-
-          if [ "$READY" -ne 1 ]; then
-            echo "MCP startup failed"
-            cat mcp.log
-            exit 1
-          fi
-
-          echo "MCP TCP server ready."
-
-      - name: Test Local MCP
+      - name: Verify MCP locally
+        shell: bash
         run: |
-          set -e
+          set -euo pipefail
 
-          BODY='{
-            "jsonrpc":"2.0",
-            "id":1,
-            "method":"initialize",
-            "params":{
-              "protocolVersion":"2025-03-26",
-              "capabilities":{},
-              "clientInfo":{"name":"local-test","version":"1.0"}
+          cat > /tmp/mcp-initialize.json <<'JSON'
+          {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+              "protocolVersion": "2025-03-26",
+              "capabilities": {},
+              "clientInfo": {
+                "name": "github-actions-healthcheck",
+                "version": "1.0.0"
+              }
             }
-          }'
+          }
+          JSON
 
-          CODE=$(curl -sS \
-            --connect-timeout 5 \
-            --max-time 15 \
-            -o /tmp/local-mcp.txt \
-            -w "%{http_code}" \
-            -X POST http://127.0.0.1:8000/mcp \
-            -H "Content-Type: application/json" \
-            -H "Accept: application/json, text/event-stream" \
-            -d "$BODY" || true)
+          passed=0
+          for attempt in $(seq 1 30); do
+            code="$(curl --silent --show-error \
+              --connect-timeout 2 --max-time 8 \
+              --output /tmp/mcp-local-response.txt \
+              --write-out '%{http_code}' \
+              -H 'Content-Type: application/json' \
+              -H 'Accept: application/json, text/event-stream' \
+              --data-binary @/tmp/mcp-initialize.json \
+              http://127.0.0.1:8000/mcp 2>/dev/null || true)"
 
-          echo "Local HTTP: $CODE"
-          cat /tmp/local-mcp.txt || true
+            if [[ "$code" == "200" ]] && grep -Eq '"serverInfo"|"protocolVersion"' /tmp/mcp-local-response.txt; then
+              echo "Local MCP initialize: PASS (HTTP 200)"
+              passed=1
+              break
+            fi
+            sleep 1
+          done
 
-          if [ "$CODE" != "200" ]; then
-            cat mcp.log
+          if [[ "$passed" != "1" ]]; then
+            echo "Local MCP initialize failed. MCP log:"
+            tail -n 100 mcp.log || true
+            echo "Response body:"
+            cat /tmp/mcp-local-response.txt 2>/dev/null || true
             exit 1
           fi
 
-      - name: Start Cloudflare Tunnel
+      - name: Start Cloudflare Named Tunnel
+        shell: bash
+        env:
+          TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
         run: |
-          set -e
+          set -euo pipefail
+          # cloudflared reads the remotely-managed tunnel token from TUNNEL_TOKEN.
+          # The token is not printed and is not placed in the process command line.
+          nohup cloudflared tunnel --no-autoupdate run > cloudflared.log 2>&1 &
+          echo "$!" > cloudflared.pid
+          sleep 5
 
-          nohup cloudflared tunnel \
-            --no-autoupdate \
-            --loglevel info \
-            --protocol http2 \
-            --url http://127.0.0.1:8000 \
-            > cloudflared.log 2>&1 &
+          if ! kill -0 "$(cat cloudflared.pid)" 2>/dev/null; then
+            echo "cloudflared exited during startup. Log:"
+            tail -n 100 cloudflared.log || true
+            exit 1
+          fi
 
-          echo $! > cloudflared.pid
+          echo "Cloudflare tunnel process started."
 
-          URL=""
+      - name: Verify public MCP endpoint
+        shell: bash
+        run: |
+          set -euo pipefail
 
-          for i in $(seq 1 90); do
-            URL=$(grep -oE \
-              'https://[-a-zA-Z0-9]+\.trycloudflare\.com' \
-              cloudflared.log | head -n 1 || true)
+          passed=0
+          for attempt in $(seq 1 60); do
+            code="$(curl --silent --show-error \
+              --connect-timeout 5 --max-time 12 \
+              --output /tmp/mcp-public-response.txt \
+              --write-out '%{http_code}' \
+              -H 'Content-Type: application/json' \
+              -H 'Accept: application/json, text/event-stream' \
+              --data-binary @/tmp/mcp-initialize.json \
+              "$MCP_URL" 2>/dev/null || true)"
 
-            if [ -n "$URL" ]; then
+            if [[ "$code" == "200" ]] && grep -Eq '"serverInfo"|"protocolVersion"' /tmp/mcp-public-response.txt; then
+              echo "Public MCP initialize: PASS (HTTP 200)"
+              echo "Public MCP URL: $MCP_URL"
+              passed=1
               break
             fi
 
-            if ! kill -0 "$(cat cloudflared.pid)" 2>/dev/null; then
-              cat cloudflared.log
-              exit 1
-            fi
-
-            sleep 2
-          done
-
-          if [ -z "$URL" ]; then
-            echo "No Cloudflare hostname generated"
-            cat cloudflared.log
-            exit 1
-          fi
-
-          echo "MCP_URL=$URL/mcp" >> "$GITHUB_ENV"
-
-          echo "================================"
-          echo "MCP URL: $URL/mcp"
-          echo "================================"
-
-      - name: Wait For Tunnel Registration
-        run: |
-          set -e
-
-          REGISTERED=0
-
-          for i in $(seq 1 45); do
-            if grep -q "Registered tunnel connection" cloudflared.log; then
-              REGISTERED=1
-              break
-            fi
-
-            if ! kill -0 "$(cat cloudflared.pid)" 2>/dev/null; then
-              cat cloudflared.log
-              exit 1
-            fi
-
-            sleep 2
-          done
-
-          if [ "$REGISTERED" -ne 1 ]; then
-            echo "Tunnel registration failed"
-            cat cloudflared.log
-            exit 1
-          fi
-
-          echo "Tunnel registered."
-
-      - name: Diagnose Public Tunnel
-        run: |
-          set +e
-
-          HOST="${MCP_URL#https://}"
-          HOST="${HOST%/mcp}"
-
-          echo "========== MCP URL =========="
-          echo "$MCP_URL"
-
-          echo "========== CLOUDFLARE DNS =========="
-
-          for TYPE in A AAAA CNAME; do
-            echo "DNS type: $TYPE"
-
-            curl -sS \
-              --connect-timeout 5 \
-              --max-time 12 \
-              -H "accept: application/dns-json" \
-              "https://cloudflare-dns.com/dns-query?name=${HOST}&type=${TYPE}"
-
-            echo
-          done
-
-          echo "========== GOOGLE DNS =========="
-
-          curl -sS \
-            --connect-timeout 5 \
-            --max-time 12 \
-            "https://dns.google/resolve?name=${HOST}&type=A"
-
-          echo
-
-          echo "========== SYSTEM DNS =========="
-
-          timeout 8 getent ahosts "$HOST" || true
-
-          echo "========== LOCAL MCP HTTP =========="
-
-          curl -i \
-            --connect-timeout 5 \
-            --max-time 12 \
-            http://127.0.0.1:8000/mcp || true
-
-          echo
-
-          echo "========== PUBLIC MCP HTTP =========="
-
-          curl -i \
-            --connect-timeout 5 \
-            --max-time 12 \
-            "$MCP_URL" || true
-
-          echo
-
-          echo "========== CLOUDFLARED LOG =========="
-
-          cat cloudflared.log || true
-
-          echo "========== MCP LOG =========="
-
-          cat mcp.log || true
-
-      - name: Verify Public DNS
-        run: |
-          set -e
-
-          HOST="${MCP_URL#https://}"
-          HOST="${HOST%/mcp}"
-
-          DNS_OK=0
-
-          for i in $(seq 1 24); do
-            echo "DNS attempt $i/24"
-
-            for TYPE in A AAAA CNAME; do
-              for SERVER in \
-                "https://cloudflare-dns.com/dns-query?name=${HOST}&type=${TYPE}" \
-                "https://dns.google/resolve?name=${HOST}&type=${TYPE}"
-              do
-                RESPONSE=$(curl -fsS \
-                  --connect-timeout 5 \
-                  --max-time 12 \
-                  -H "accept: application/dns-json" \
-                  "$SERVER" || true)
-
-                if python -c '
-          import json,sys
-          try:
-              d=json.load(sys.stdin)
-              sys.exit(0 if d.get("Status")==0 and d.get("Answer") else 1)
-          except Exception:
-              sys.exit(1)
-          ' <<< "$RESPONSE"; then
-                  echo "DNS resolved successfully."
-                  echo "$RESPONSE"
-                  DNS_OK=1
-                  break 3
-                fi
-              done
-            done
-
+            echo "Public endpoint not ready yet: attempt ${attempt}/60 (HTTP ${code:-unknown})"
             sleep 5
           done
 
-          if [ "$DNS_OK" -ne 1 ]; then
-            echo "Public DNS failed."
-            echo "========== CLOUDFLARED LOG =========="
-            cat cloudflared.log || true
+          if [[ "$passed" != "1" ]]; then
+            echo "Public MCP check failed for $MCP_URL"
+            echo "DNS lookup:"
+            getent ahosts "$MCP_HOST" || true
+            echo "MCP log:"
+            tail -n 100 mcp.log || true
+            echo "Cloudflared log:"
+            tail -n 100 cloudflared.log || true
+            echo "Public response body:"
+            cat /tmp/mcp-public-response.txt 2>/dev/null || true
             exit 1
           fi
 
-      - name: Verify Public MCP Protocol
+      - name: Keep MCP online
+        shell: bash
         run: |
-          set -e
-
-          BODY='{
-            "jsonrpc":"2.0",
-            "id":2,
-            "method":"initialize",
-            "params":{
-              "protocolVersion":"2025-03-26",
-              "capabilities":{},
-              "clientInfo":{"name":"public-test","version":"1.0"}
-            }
-          }'
-
-          SUCCESS=0
-
-          for i in $(seq 1 10); do
-            echo "Public MCP attempt $i/10"
-
-            CODE=$(curl -sS \
-              --connect-timeout 5 \
-              --max-time 12 \
-              -o /tmp/public-mcp.txt \
-              -w "%{http_code}" \
-              -X POST "$MCP_URL" \
-              -H "Content-Type: application/json" \
-              -H "Accept: application/json, text/event-stream" \
-              -d "$BODY" || true)
-
-            echo "HTTP status: $CODE"
-
-            if [ "$CODE" = "200" ]; then
-              SUCCESS=1
-              break
-            fi
-
-            cat /tmp/public-mcp.txt 2>/dev/null || true
-            sleep 5
-          done
-
-          if [ "$SUCCESS" -ne 1 ]; then
-            echo "Public MCP failed."
-            cat cloudflared.log
-            cat mcp.log
-            exit 1
-          fi
-
-          echo "========== MCP RESPONSE =========="
-          cat /tmp/public-mcp.txt
-
-          echo ""
-          echo "================================"
-          echo "LINUX MCP ONLINE"
-          echo "URL: $MCP_URL"
-          echo "================================"
-
-      - name: Keep MCP Alive
-        run: |
-          echo "Linux MCP is running."
+          set -euo pipefail
+          echo "MCP is online at $MCP_URL"
+          echo "This GitHub-hosted runner is temporary and the job is limited to 350 minutes."
 
           while true; do
             if ! kill -0 "$(cat mcp.pid)" 2>/dev/null; then
-              echo "MCP stopped"
-              cat mcp.log
+              echo "MCP server process stopped. Log:"
+              tail -n 100 mcp.log || true
               exit 1
             fi
 
             if ! kill -0 "$(cat cloudflared.pid)" 2>/dev/null; then
-              echo "Cloudflared stopped"
-              cat cloudflared.log
+              echo "Cloudflare tunnel process stopped. Log:"
+              tail -n 100 cloudflared.log || true
               exit 1
             fi
 
-            sleep 20
+            sleep 30
           done
-
-      - name: Diagnostics
-        if: always()
-        run: |
-          echo "========== MCP LOG =========="
-          cat mcp.log 2>/dev/null || true
-
-          echo "========== CLOUDFLARED LOG =========="
-          cat cloudflared.log 2>/dev/null || true
-
-          echo "========== PROCESSES =========="
-          ps aux | grep -E 'cloudflared|linux_mcp' || true
-
-          echo "========== DNS CONFIG =========="
-          cat /etc/resolv.conf || true

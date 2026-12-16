@@ -1,5 +1,5 @@
 
-name: Linux MCP Only
+name: Linux MCP Quick Tunnel
 
 on:
   workflow_dispatch:
@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: linux-mcp-only
+  group: linux-mcp-quick
   cancel-in-progress: true
 
 jobs:
@@ -16,685 +16,285 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 360
 
-    env:
-      ARCHIVE_ID: 15p2lWWx3xWx-8SthasWbFbyj284FY0Ph
-      PYTHONUNBUFFERED: "1"
-
     steps:
-
-      # ==========================================
-      # 1. PREPARE LINUX
-      # ==========================================
-
-      - name: Prepare Linux
-        shell: bash
+      - name: Prepare Ubuntu
         run: |
-          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            curl wget unzip p7zip-full \
+            python3 python3-pip python3-venv \
+            jq procps lsof
 
-          mkdir -p downloads extracted logs tools
+          mkdir -p "$GITHUB_WORKSPACE"/{downloads,extracted,logs}
 
-          echo "LINUX MCP RUNNER"
-          uname -a
-          cat /etc/os-release
-
-          echo "CPU:"
-          nproc
-
-          echo "MEMORY:"
-          free -h
-
-          echo "STORAGE:"
-          df -h /
-
-
-      # ==========================================
-      # 2. PYTHON DEPENDENCIES
-      # ==========================================
-
-      - name: Install Python Dependencies
-        shell: bash
+      - name: Install Cloudflared
         run: |
-          set -euo pipefail
+          sudo mkdir -p /usr/share/keyrings
 
-          python3 -m pip install --upgrade pip
+          curl -fsSL \
+            https://pkg.cloudflare.com/cloudflare-main.gpg \
+            | sudo tee /usr/share/keyrings/cloudflare-main.gpg >/dev/null
 
-          python3 -m pip install \
-            fastmcp==4.2.10 \
-            psutil==7.2.2 \
-            gdown==5.2.0 \
-            httpx
-
-          python3 -c "
-          import fastmcp
-          import psutil
-          print('FastMCP dependencies: PASS')
-          "
-
-
-      # ==========================================
-      # 3. DOWNLOAD ARCHIVE
-      # ==========================================
-
-      - name: Download Google Drive Archive
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          gdown --fuzzy \
-            "https://drive.google.com/file/d/${ARCHIVE_ID}/view" \
-            -O downloads/archive.rar
-
-          test -s downloads/archive.rar
-
-          echo "Archive downloaded:"
-          ls -lh downloads/archive.rar
-
-
-      # ==========================================
-      # 4. INSTALL 7-ZIP
-      # ==========================================
-
-      - name: Install 7-Zip
-        shell: bash
-        run: |
-          set -euo pipefail
+          echo "deb [signed-by=/usr/share/keyrings/cloudflare-main.gpg] https://pkg.cloudflare.com/cloudflared any main" \
+            | sudo tee /etc/apt/sources.list.d/cloudflared.list
 
           sudo apt-get update
+          sudo apt-get install -y cloudflared
 
-          sudo apt-get install -y 7zip curl
+          cloudflared --version
 
-          7z
+      - name: Install Python Dependencies
+        run: |
+          python3 -m venv "$GITHUB_WORKSPACE/venv"
+          source "$GITHUB_WORKSPACE/venv/bin/activate"
 
+          pip install --upgrade pip
+          pip install fastmcp==4.2.10 psutil==7.2.2
 
-      # ==========================================
-      # 5. EXTRACT RAR5
-      # ==========================================
+      - name: Download Google Drive Archive
+        run: |
+          FILE_ID="15p2lWWx3xWx-8SthasWbFbyj284FY0Ph"
+          URL="https://drive.google.com/uc?export=download&id=${FILE_ID}"
 
-      - name: Test and Extract RAR5
-        shell: bash
+          curl -fL --retry 5 --retry-delay 3 \
+            "$URL" \
+            -o "$GITHUB_WORKSPACE/downloads/archive.rar"
+
+          ls -lh "$GITHUB_WORKSPACE/downloads/archive.rar"
+
+      - name: Extract RAR5
         env:
           ARCHIVE_PASSWORD: ${{ secrets.ARCHIVE_PASSWORD }}
         run: |
-          set -euo pipefail
-
-          if [ -z "${ARCHIVE_PASSWORD:-}" ]; then
-            echo "ARCHIVE_PASSWORD secret is missing."
+          if [ -z "$ARCHIVE_PASSWORD" ]; then
+            echo "ARCHIVE_PASSWORD secret is missing"
             exit 1
           fi
 
-          echo "Testing archive..."
+          7z t "$GITHUB_WORKSPACE/downloads/archive.rar" \
+            -p"$ARCHIVE_PASSWORD"
 
-          7z t downloads/archive.rar \
-            "-p${ARCHIVE_PASSWORD}"
-
-          echo "Extracting archive..."
-
-          7z x downloads/archive.rar \
-            "-p${ARCHIVE_PASSWORD}" \
-            -oextracted \
+          7z x "$GITHUB_WORKSPACE/downloads/archive.rar" \
+            -p"$ARCHIVE_PASSWORD" \
+            -o"$GITHUB_WORKSPACE/extracted" \
             -y
 
-          echo "Extraction completed."
-
-          find extracted -type f | wc -l
-          du -sh extracted
-
-
-      # ==========================================
-      # 6. CREATE MCP SERVER - 14 TOOLS
-      # ==========================================
-
       - name: Create MCP Server
-        shell: bash
         run: |
-          set -euo pipefail
-
-          cat > mcp_server.py <<'PY'
+          cat > "$GITHUB_WORKSPACE/mcp_server.py" <<'PY'
           import os
           import sys
           import json
           import socket
           import platform
           import subprocess
-          import shutil
-
-          from pathlib import Path
-          from datetime import datetime, timezone
-
+          import pathlib
           import psutil
+
           from fastmcp import FastMCP
 
-          BASE = Path(
-              os.environ.get(
-                  "GITHUB_WORKSPACE",
-                  os.getcwd()
-              )
-          ).resolve()
+          ROOT = pathlib.Path(os.environ["GITHUB_WORKSPACE"]).resolve()
 
-          PUBLIC_HOST = os.environ.get(
-              "MCP_PUBLIC_HOST",
-              ""
-          )
+          mcp = FastMCP("Linux MCP Server")
 
-          mcp = FastMCP("Linux Cloud MCP")
+          def safe_path(path):
+              p = (ROOT / path).resolve()
+              if p != ROOT and ROOT not in p.parents:
+                  raise ValueError("Path outside workspace")
+              return p
 
-          def safe_path(path="."):
-              candidate = Path(path)
-
-              if not candidate.is_absolute():
-                  candidate = BASE / candidate
-
-              candidate = candidate.resolve()
-
-              try:
-                  candidate.relative_to(BASE)
-              except ValueError:
-                  raise ValueError(
-                      "Access outside workspace is not allowed."
-                  )
-
-              return candidate
-
-          def json_result(data):
-              return json.dumps(
-                  data,
-                  indent=2,
-                  ensure_ascii=False,
-                  default=str
-              )
-
-          # 1. Terminal
-          @mcp.tool
-          def terminal(
-              command: str,
-              cwd: str = ".",
-              timeout: int = 60
-          ):
+          @mcp.tool()
+          def terminal(command: str):
               """Execute a shell command."""
-
-              workdir = safe_path(cwd)
-
-              if not workdir.is_dir():
-                  return "Working directory does not exist."
-
-              timeout = max(1, min(int(timeout), 120))
-
-              try:
-                  result = subprocess.run(
-                      command,
-                      shell=True,
-                      cwd=str(workdir),
-                      capture_output=True,
-                      text=True,
-                      timeout=timeout
-                  )
-
-                  return json_result({
-                      "returncode": result.returncode,
-                      "stdout": result.stdout[-20000:],
-                      "stderr": result.stderr[-10000:]
-                  })
-
-              except subprocess.TimeoutExpired:
-                  return "Command timed out."
-
-              except Exception as exc:
-                  return str(exc)
-
-          # 2. System information
-          @mcp.tool
-          def system_info():
-              """Return Linux system information."""
-
-              memory = psutil.virtual_memory()
-
-              return json_result({
-                  "platform": platform.platform(),
-                  "system": platform.system(),
-                  "release": platform.release(),
-                  "architecture": platform.machine(),
-                  "processor": platform.processor(),
-                  "cpu_count": psutil.cpu_count(),
-                  "memory_total": memory.total,
-                  "memory_available": memory.available,
-                  "python": sys.version,
-                  "hostname": socket.gethostname(),
-                  "workspace": str(BASE),
-                  "time_utc": datetime.now(
-                      timezone.utc
-                  ).isoformat()
-              })
-
-          # 3. List processes
-          @mcp.tool
-          def list_processes(limit: int = 100):
-              """List running processes."""
-
-              processes = []
-
-              limit = max(1, min(int(limit), 300))
-
-              for process in psutil.process_iter([
-                  "pid",
-                  "name",
-                  "username",
-                  "status",
-                  "cpu_percent",
-                  "memory_percent"
-              ]):
-                  try:
-                      processes.append(process.info)
-                  except (
-                      psutil.NoSuchProcess,
-                      psutil.AccessDenied
-                  ):
-                      continue
-
-                  if len(processes) >= limit:
-                      break
-
-              return json_result(processes)
-
-          # 4. Process control
-          @mcp.tool
-          def process_control(pid: int, action: str):
-              """Terminate or kill a process."""
-
-              try:
-                  pid = int(pid)
-
-                  if pid == os.getpid():
-                      return "Cannot terminate MCP server."
-
-                  process = psutil.Process(pid)
-
-                  if action == "terminate":
-                      process.terminate()
-                  elif action == "kill":
-                      process.kill()
-                  else:
-                      return "Use terminate or kill."
-
-                  return f"Action sent to PID {pid}."
-
-              except Exception as exc:
-                  return str(exc)
-
-          # 5. List files
-          @mcp.tool
-          def list_files(
-              path: str = ".",
-              recursive: bool = False,
-              limit: int = 300
-          ):
-              """List workspace files and directories."""
-
-              target = safe_path(path)
-
-              if not target.exists():
-                  return "Path does not exist."
-
-              limit = max(1, min(int(limit), 1000))
-
-              iterator = (
-                  target.rglob("*")
-                  if recursive
-                  else target.iterdir()
+              r = subprocess.run(
+                  command, shell=True, cwd=ROOT,
+                  capture_output=True, text=True, timeout=120
               )
+              return {"returncode": r.returncode,
+                      "stdout": r.stdout[-15000:],
+                      "stderr": r.stderr[-5000:]}
 
-              results = []
+          @mcp.tool()
+          def system_info():
+              return {
+                  "platform": platform.platform(),
+                  "python": sys.version,
+                  "cpu_count": os.cpu_count(),
+                  "memory": psutil.virtual_memory()._asdict()
+              }
 
-              for item in iterator:
-                  try:
-                      results.append({
-                          "path": str(item.relative_to(BASE)),
-                          "type": (
-                              "directory"
-                              if item.is_dir()
-                              else "file"
-                          ),
-                          "size": (
-                              item.stat().st_size
-                              if item.is_file()
-                              else None
-                          )
-                      })
-                  except OSError:
-                      continue
+          @mcp.tool()
+          def list_processes():
+              return [
+                  {"pid": p.pid, "name": p.info["name"],
+                   "status": p.info["status"]}
+                  for p in psutil.process_iter(
+                      ["name", "status"]
+                  )
+              ]
 
-                  if len(results) >= limit:
-                      break
+          @mcp.tool()
+          def process_control(pid: int, action: str):
+              p = psutil.Process(pid)
+              if action == "terminate":
+                  p.terminate()
+              elif action == "kill":
+                  p.kill()
+              elif action == "suspend":
+                  p.suspend()
+              elif action == "resume":
+                  p.resume()
+              else:
+                  return "Invalid action"
+              return "OK"
 
-              return json_result(results)
+          @mcp.tool()
+          def list_files(path: str = "."):
+              p = safe_path(path)
+              return [
+                  {"name": x.name, "directory": x.is_dir(),
+                   "size": x.stat().st_size if x.is_file() else 0}
+                  for x in p.iterdir()
+              ]
 
-          # 6. Read file
-          @mcp.tool
+          @mcp.tool()
           def read_file(path: str):
-              """Read a text file."""
+              return safe_path(path).read_text(errors="replace")[:30000]
 
-              target = safe_path(path)
-
-              if not target.is_file():
-                  return "File does not exist."
-
-              if target.stat().st_size > 2_000_000:
-                  return "File is larger than 2 MB."
-
-              try:
-                  return target.read_text(
-                      encoding="utf-8",
-                      errors="replace"
-                  )
-              except Exception as exc:
-                  return str(exc)
-
-          # 7. Write file
-          @mcp.tool
+          @mcp.tool()
           def write_file(path: str, content: str):
-              """Write a text file."""
+              p = safe_path(path)
+              p.parent.mkdir(parents=True, exist_ok=True)
+              p.write_text(content)
+              return "Written: " + str(p)
 
-              target = safe_path(path)
-
-              if len(content.encode("utf-8")) > 2_000_000:
-                  return "Content is larger than 2 MB."
-
-              try:
-                  target.parent.mkdir(
-                      parents=True,
-                      exist_ok=True
-                  )
-
-                  target.write_text(
-                      content,
-                      encoding="utf-8"
-                  )
-
-                  return json_result({
-                      "status": "written",
-                      "path": str(target.relative_to(BASE)),
-                      "bytes": target.stat().st_size
-                  })
-
-              except Exception as exc:
-                  return str(exc)
-
-          # 8. Find files
-          @mcp.tool
-          def find_files(
-              pattern: str,
-              path: str = ".",
-              limit: int = 200
-          ):
-              """Find files by filename pattern."""
-
-              root = safe_path(path)
-
-              if not root.is_dir():
-                  return "Directory does not exist."
-
-              limit = max(1, min(int(limit), 1000))
-
+          @mcp.tool()
+          def find_files(pattern: str):
               results = []
-
-              for item in root.rglob(pattern):
-                  results.append(
-                      str(item.relative_to(BASE))
-                  )
-
-                  if len(results) >= limit:
+              for p in ROOT.rglob(pattern):
+                  if len(results) >= 500:
                       break
+                  results.append(str(p.relative_to(ROOT)))
+              return results
 
-              return json_result(results)
-
-          # 9. Network information
-          @mcp.tool
+          @mcp.tool()
           def network_info():
-              """Return network interface information."""
-
-              interfaces = {}
-
-              for name, addresses in (
-                  psutil.net_if_addrs().items()
-              ):
-                  interfaces[name] = [
-                      {
-                          "address": item.address,
-                          "netmask": item.netmask,
-                          "family": str(item.family)
-                      }
-                      for item in addresses
-                  ]
-
-              stats = psutil.net_if_stats()
-
-              return json_result({
+              return {
                   "hostname": socket.gethostname(),
-                  "interfaces": interfaces,
-                  "interface_status": {
-                      name: {
-                          "isup": item.isup,
-                          "speed": item.speed
-                      }
-                      for name, item in stats.items()
+                  "interfaces": {
+                      k: [str(a.address) for a in v]
+                      for k, v in psutil.net_if_addrs().items()
                   }
-              })
+              }
 
-          # 10. GPU information
-          @mcp.tool
+          @mcp.tool()
           def gpu_info():
-              """Return NVIDIA GPU information."""
-
-              executable = shutil.which("nvidia-smi")
-
-              if not executable:
-                  return "nvidia-smi not found. GPU unavailable."
-
-              try:
-                  result = subprocess.run(
-                      [
-                          executable,
-                          "--query-gpu=name,memory.total,"
-                          "memory.used,utilization.gpu",
-                          "--format=csv"
-                      ],
-                      capture_output=True,
-                      text=True,
-                      timeout=15
-                  )
-
-                  return json_result({
-                      "returncode": result.returncode,
-                      "stdout": result.stdout,
-                      "stderr": result.stderr
-                  })
-
-              except Exception as exc:
-                  return str(exc)
-
-          # 11. Storage information
-          @mcp.tool
-          def storage_info():
-              """Return disk usage information."""
-
-              paths = ["/", str(BASE)]
+              commands = [
+                  ["nvidia-smi"],
+                  ["lspci"]
+              ]
               result = {}
+              for cmd in commands:
+                  try:
+                      r = subprocess.run(
+                          cmd, capture_output=True,
+                          text=True, timeout=10
+                      )
+                      result[cmd[0]] = r.stdout[:10000] or r.stderr[:2000]
+                  except Exception as e:
+                      result[cmd[0]] = str(e)
+              return result
 
-              for path in paths:
-                  usage = psutil.disk_usage(path)
-
-                  result[path] = {
-                      "total": usage.total,
-                      "used": usage.used,
-                      "free": usage.free,
-                      "percent": usage.percent
-                  }
-
-              return json_result(result)
-
-          # 12. Python execution
-          @mcp.tool
-          def python_execute(code: str, timeout: int = 60):
-              """Execute Python code."""
-
-              timeout = max(1, min(int(timeout), 120))
-
-              try:
-                  result = subprocess.run(
-                      [sys.executable, "-c", code],
-                      cwd=str(BASE),
-                      capture_output=True,
-                      text=True,
-                      timeout=timeout
-                  )
-
-                  return json_result({
-                      "returncode": result.returncode,
-                      "stdout": result.stdout[-20000:],
-                      "stderr": result.stderr[-10000:]
-                  })
-
-              except subprocess.TimeoutExpired:
-                  return "Python execution timed out."
-
-              except Exception as exc:
-                  return str(exc)
-
-          # 13. Downloads directory
-          @mcp.tool
-          def downloads_directory():
-              """Return downloads directory."""
-
-              directory = BASE / "downloads"
-              directory.mkdir(parents=True, exist_ok=True)
-
-              return json_result({
-                  "downloads": str(directory),
-                  "files": [
-                      item.name
-                      for item in directory.iterdir()
+          @mcp.tool()
+          def storage_info():
+              return {
+                  "disk": psutil.disk_usage(str(ROOT))._asdict(),
+                  "partitions": [
+                      p._asdict() for p in psutil.disk_partitions()
                   ]
-              })
+              }
 
-          # 14. Archive information
-          @mcp.tool
-          def archive_info(
-              archive_path: str = "downloads/archive.rar"
-          ):
-              """Return archive listing using 7-Zip."""
+          @mcp.tool()
+          def python_execute(code: str):
+              r = subprocess.run(
+                  [sys.executable, "-c", code],
+                  cwd=ROOT, capture_output=True,
+                  text=True, timeout=120
+              )
+              return {
+                  "returncode": r.returncode,
+                  "stdout": r.stdout[-15000:],
+                  "stderr": r.stderr[-5000:]
+              }
 
-              target = safe_path(archive_path)
+          @mcp.tool()
+          def downloads_directory():
+              p = ROOT / "downloads"
+              return [x.name for x in p.iterdir()]
 
-              if not target.is_file():
-                  return "Archive does not exist."
-
-              executable = shutil.which("7z")
-
-              if not executable:
-                  return "7-Zip not found."
-
-              try:
-                  result = subprocess.run(
-                      [executable, "l", "-slt", str(target)],
-                      capture_output=True,
-                      text=True,
-                      timeout=60
-                  )
-
-                  return json_result({
-                      "returncode": result.returncode,
-                      "stdout": result.stdout[-30000:],
-                      "stderr": result.stderr[-5000:]
-                  })
-
-              except Exception as exc:
-                  return str(exc)
+          @mcp.tool()
+          def archive_info():
+              p = ROOT / "downloads/archive.rar"
+              return {
+                  "exists": p.exists(),
+                  "size": p.stat().st_size if p.exists() else 0,
+                  "extracted": [str(x.relative_to(ROOT))
+                                for x in (ROOT / "extracted").rglob("*")]
+              }
 
           if __name__ == "__main__":
-
-              if not PUBLIC_HOST:
-                  raise RuntimeError(
-                      "MCP_PUBLIC_HOST is missing."
-                  )
-
-              allowed_hosts = [
-                  "127.0.0.1",
-                  "127.0.0.1:8000",
-                  "localhost",
-                  "localhost:8000",
-                  PUBLIC_HOST
-              ]
-
-              allowed_origins = [
-                  "https://chatgpt.com",
-                  "https://chat.openai.com"
-              ]
-
-              print("Starting Linux MCP...")
-              print("Public host:", PUBLIC_HOST)
-              print("Port: 8000")
-              print("Endpoint: /mcp")
-              print("Tools: 14")
-              print("Transport: Stateless JSON")
-
               mcp.run(
                   transport="http",
                   host="127.0.0.1",
                   port=8000,
-                  path="/mcp",
-                  json_response=True,
-                  stateless_http=True,
-                  host_origin_protection=True,
-                  allowed_hosts=allowed_hosts,
-                  allowed_origins=allowed_origins
+                  path="/mcp"
               )
           PY
 
-          python3 -m py_compile mcp_server.py
-
-          echo "MCP server created."
-          echo "14 tools registered."
-
-
-      # ==========================================
-      # 7. INSTALL CLOUDFLARED
-      # ==========================================
-
-      - name: Install Cloudflared
-        shell: bash
+      - name: Start MCP Server
         run: |
-          set -euo pipefail
+          source "$GITHUB_WORKSPACE/venv/bin/activate"
 
-          curl -fsSL \
-            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64" \
-            -o tools/cloudflared
+          nohup python "$GITHUB_WORKSPACE/mcp_server.py" \
+            > "$GITHUB_WORKSPACE/logs/mcp.log" 2>&1 < /dev/null &
 
-          chmod +x tools/cloudflared
+          echo $! > mcp.pid
 
-          sudo install \
-            tools/cloudflared \
-            /usr/local/bin/cloudflared
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8000/mcp >/dev/null; then
+              echo "MCP HTTP server is listening"
+              break
+            fi
+            sleep 2
+          done
 
-          cloudflared --version
+          kill -0 "$(cat mcp.pid)"
 
+      - name: Verify MCP Tools
+        run: |
+          source "$GITHUB_WORKSPACE/venv/bin/activate"
 
-      # ==========================================
-      # 8. CREATE THE ONLY MCP TUNNEL
-      # ==========================================
+          python - <<'PY'
+          import asyncio
+          from fastmcp import Client
 
-      - name: Start Dedicated MCP Tunnel
-        id: mcp_tunnel
-        shell: bash
+          async def main():
+              async with Client("http://127.0.0.1:8000/mcp") as c:
+                  tools = await c.list_tools()
+                  print("TOOLS:", len(tools))
+                  for t in tools:
+                      print(t.name)
+                  assert len(tools) == 14
+
+          asyncio.run(main())
+          PY
+
+      - name: Start Single Cloudflare Quick Tunnel
+        id: tunnel
         run: |
           set -euo pipefail
 
           LOG="$GITHUB_WORKSPACE/logs/cloudflared-mcp.log"
-
-          rm -f "$LOG"
-
-          # ONLY ONE CLOUDFLARE TUNNEL.
-          # ONLY MCP PORT 8000.
-          # NO DEBUG TERMINAL.
-          # NO PORT 8391.
 
           nohup cloudflared tunnel \
             --no-autoupdate \
@@ -704,507 +304,95 @@ jobs:
             --url http://127.0.0.1:8000 \
             > "$LOG" 2>&1 < /dev/null &
 
-          TUNNEL_PID=$!
+          PID=$!
+          echo "$PID" > cloudflared-mcp.pid
 
-          echo "$TUNNEL_PID" > cloudflared-mcp.pid
-
-          echo "MCP tunnel PID: $TUNNEL_PID"
-
-          MCP_HOST=""
+          URL=""
 
           for i in $(seq 1 90); do
+            URL=$(grep -Eo \
+              'https://[a-zA-Z0-9-]+\.trycloudflare\.com' \
+              "$LOG" | head -n 1 || true)
 
-            if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
-              echo "MCP tunnel process stopped."
-              cat "$LOG"
-              exit 1
+            if [ -n "$URL" ]; then
+              break
             fi
 
-            MCP_HOST=$(
-              grep -Eo \
-              'https://[a-zA-Z0-9-]+\.trycloudflare\.com' \
-              "$LOG" | head -n 1 || true
-            )
-
-            if [ -n "$MCP_HOST" ]; then
-              break
+            if ! kill -0 "$PID" 2>/dev/null; then
+              cat "$LOG"
+              exit 1
             fi
 
             sleep 2
           done
 
-          if [ -z "$MCP_HOST" ]; then
-            echo "Could not obtain MCP tunnel URL."
+          if [ -z "$URL" ]; then
             cat "$LOG"
             exit 1
           fi
-
-          MCP_PUBLIC_HOST="${MCP_HOST#https://}"
-          MCP_URL="${MCP_HOST}/mcp"
-
-          echo "Waiting for Cloudflare registration..."
 
           REGISTERED=0
 
           for i in $(seq 1 60); do
-
-            if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
-              echo "MCP tunnel stopped."
-              cat "$LOG"
-              exit 1
-            fi
-
             if grep -q "Registered tunnel connection" "$LOG"; then
               REGISTERED=1
               break
             fi
-
             sleep 2
           done
 
           if [ "$REGISTERED" -ne 1 ]; then
-            echo "Cloudflare registration failed."
             cat "$LOG"
+            echo "Tunnel registration not confirmed"
             exit 1
           fi
 
+          MCP_URL="${URL}/mcp"
+
           echo "$MCP_URL" > MCP_URL.txt
-
-          echo "MCP_URL=$MCP_URL" >> "$GITHUB_OUTPUT"
-          echo "MCP_HOST=$MCP_PUBLIC_HOST" >> "$GITHUB_OUTPUT"
-
-          echo "MCP_PUBLIC_URL=$MCP_URL" >> "$GITHUB_ENV"
-          echo "MCP_PUBLIC_HOST=$MCP_PUBLIC_HOST" >> "$GITHUB_ENV"
+          echo "MCP_URL=$MCP_URL" >> "$GITHUB_ENV"
 
           {
-            echo "## Dedicated MCP Tunnel"
+            echo "## Cloudflare MCP Quick Tunnel"
             echo ""
             echo "**MCP URL:** $MCP_URL"
             echo ""
-            echo '**Destination:** `http://127.0.0.1:8000`'
-            echo ""
-            echo '**Endpoint:** `/mcp`'
+            echo "**Destination:** 127.0.0.1:8000"
             echo ""
             echo "**Registration:** SUCCESS"
             echo ""
-            echo "**Cloudflare tunnels started:** 1"
+            echo "**Tunnel count:** 1"
           } >> "$GITHUB_STEP_SUMMARY"
 
-          echo ""
-          echo "======================================"
-          echo "ONLY MCP TUNNEL"
-          echo "======================================"
+          echo "================================"
+          echo "MCP QUICK TUNNEL READY"
           echo "$MCP_URL"
-          echo "Destination: 127.0.0.1:8000"
-          echo "Registration: SUCCESS"
-          echo "Cloudflare tunnel count: 1"
-          echo "======================================"
+          echo "================================"
 
-          kill -0 "$TUNNEL_PID"
-
-
-      # ==========================================
-      # 9. START MCP SERVER
-      # ==========================================
-
-      - name: Start MCP Server
-        shell: bash
-        env:
-          MCP_PUBLIC_HOST: ${{ steps.mcp_tunnel.outputs.MCP_HOST }}
-        run: |
-          set -euo pipefail
-
-          if [ -z "${MCP_PUBLIC_HOST:-}" ]; then
-            echo "MCP public hostname missing."
-            exit 1
-          fi
-
-          # Do not expose GitHub tokens or archive password
-          # to the publicly reachable MCP process.
-
-          nohup env -i \
-            PATH="$PATH" \
-            HOME="$HOME" \
-            LANG="C.UTF-8" \
-            GITHUB_WORKSPACE="$GITHUB_WORKSPACE" \
-            PYTHONUNBUFFERED=1 \
-            MCP_PUBLIC_HOST="$MCP_PUBLIC_HOST" \
-            python3 -u mcp_server.py \
-            > logs/mcp-server.log 2>&1 < /dev/null &
-
-          MCP_PID=$!
-
-          echo "$MCP_PID" > mcp-server.pid
-
-          echo "MCP PID: $MCP_PID"
-
-          READY=0
-
-          for i in $(seq 1 60); do
-
-            if ! kill -0 "$MCP_PID" 2>/dev/null; then
-              echo "MCP server stopped."
-              cat logs/mcp-server.log
-              exit 1
-            fi
-
-            if python3 -c '
-          import socket
-          s = socket.create_connection(
-              ("127.0.0.1", 8000),
-              timeout=2
-          )
-          s.close()
-          ' 2>/dev/null; then
-              READY=1
-              break
-            fi
-
-            sleep 2
-          done
-
-          if [ "$READY" -ne 1 ]; then
-            echo "MCP port 8000 did not start."
-            cat logs/mcp-server.log
-            exit 1
-          fi
-
-          echo "MCP SERVER: READY"
-
-          tail -n 35 logs/mcp-server.log
-
-
-      # ==========================================
-      # 10. LOCAL MCP TEST
-      # ==========================================
-
-      - name: Verify Local MCP
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          python3 <<'PY'
-          import asyncio
-          from fastmcp import Client
-
-          async def main():
-              url = "http://127.0.0.1:8000/mcp"
-
-              print("Connecting:", url)
-
-              async with Client(url) as client:
-                  tools = await client.list_tools()
-
-                  print("LOCAL MCP: SUCCESS")
-                  print("TOOLS:", len(tools))
-
-                  for tool in tools:
-                      print("-", tool.name)
-
-                  if len(tools) != 14:
-                      raise RuntimeError(
-                          f"Expected 14 tools, got {len(tools)}"
-                      )
-
-          asyncio.run(main())
-          PY
-
-
-      # ==========================================
-      # 11. PUBLIC MCP TEST
-      # DNS FAILURE DOES NOT STOP THE TUNNEL
-      # ==========================================
-
-      - name: Verify Public MCP
-        id: public_test
-        continue-on-error: true
-        shell: bash
-        env:
-          MCP_PUBLIC_URL: ${{ steps.mcp_tunnel.outputs.MCP_URL }}
-          MCP_PUBLIC_HOST: ${{ steps.mcp_tunnel.outputs.MCP_HOST }}
-        run: |
-          set -uo pipefail
-
-          echo "======================================"
-          echo "PUBLIC MCP DNS TEST"
-          echo "======================================"
-
-          echo "Host: $MCP_PUBLIC_HOST"
-
-          DNS_IPS=""
-
-          for attempt in $(seq 1 12); do
-
-            echo "DNS attempt $attempt / 12"
-
-            GOOGLE_JSON=$(
-              curl -fsS \
-                --max-time 5 \
-                --resolve dns.google:443:8.8.8.8 \
-                "https://dns.google/resolve?name=${MCP_PUBLIC_HOST}&type=A" \
-                2>/dev/null || true
-            )
-
-            GOOGLE_IPS=$(
-              printf '%s' "$GOOGLE_JSON" |
-              python3 -c '
-          import json, sys
-          try:
-              d = json.load(sys.stdin)
-              print("\n".join(
-                  x["data"] for x in d.get("Answer", [])
-                  if x.get("type") == 1
-              ))
-          except Exception:
-              pass
-          ' 2>/dev/null || true
-            )
-
-            if [ -n "$GOOGLE_IPS" ]; then
-              DNS_IPS="$GOOGLE_IPS"
-              echo "Google DNS: SUCCESS"
-              break
-            fi
-
-            CLOUDFLARE_JSON=$(
-              curl -fsS \
-                --max-time 5 \
-                --resolve cloudflare-dns.com:443:1.1.1.1 \
-                -H "accept: application/dns-json" \
-                "https://cloudflare-dns.com/dns-query?name=${MCP_PUBLIC_HOST}&type=A" \
-                2>/dev/null || true
-            )
-
-            CLOUDFLARE_IPS=$(
-              printf '%s' "$CLOUDFLARE_JSON" |
-              python3 -c '
-          import json, sys
-          try:
-              d = json.load(sys.stdin)
-              print("\n".join(
-                  x["data"] for x in d.get("Answer", [])
-                  if x.get("type") == 1
-              ))
-          except Exception:
-              pass
-          ' 2>/dev/null || true
-            )
-
-            if [ -n "$CLOUDFLARE_IPS" ]; then
-              DNS_IPS="$CLOUDFLARE_IPS"
-              echo "Cloudflare DNS: SUCCESS"
-              break
-            fi
-
-            SYSTEM_IPS=$(
-              getent ahostsv4 "$MCP_PUBLIC_HOST" |
-              awk '{print $1}' |
-              sort -u || true
-            )
-
-            if [ -n "$SYSTEM_IPS" ]; then
-              DNS_IPS="$SYSTEM_IPS"
-              echo "System DNS: SUCCESS"
-              break
-            fi
-
-            sleep 5
-          done
-
-          if [ -z "$DNS_IPS" ]; then
-            echo "WARNING: Runner DNS cannot resolve the Quick Tunnel yet."
-            echo "The MCP tunnel remains running."
-            echo "Public test will be skipped."
-
-            echo "RESULT=DNS_UNAVAILABLE" >> "$GITHUB_OUTPUT"
-
-            {
-              echo "## Public MCP Test"
-              echo ""
-              echo "**DNS:** Not resolved by this runner."
-              echo ""
-              echo "**Tunnel:** Still running."
-            } >> "$GITHUB_STEP_SUMMARY"
-
-            exit 0
-          fi
-
-          echo ""
-          echo "Resolved IPs:"
-          printf '%s\n' "$DNS_IPS"
-
-          while IFS= read -r ip; do
-            if [ -n "$ip" ]; then
-              printf '%s %s\n' \
-                "$ip" "$MCP_PUBLIC_HOST" |
-                sudo tee -a /etc/hosts >/dev/null
-            fi
-          done <<< "$DNS_IPS"
-
-          echo ""
-          echo "Testing public MCP endpoint..."
-
-          if python3 <<'PY'
-          import asyncio
-          import os
-          from fastmcp import Client
-
-          async def main():
-              url = os.environ["MCP_PUBLIC_URL"]
-
-              print("Public URL:", url)
-
-              async with Client(url) as client:
-                  tools = await client.list_tools()
-
-                  print("PUBLIC MCP INITIALIZATION: PASS")
-                  print("PUBLIC TOOLS:", len(tools))
-
-                  for tool in tools:
-                      print("-", tool.name)
-
-                  if len(tools) != 14:
-                      raise RuntimeError(
-                          f"Expected 14 tools, got {len(tools)}"
-                      )
-
-                  print("PUBLIC MCP TEST: SUCCESS")
-
-          asyncio.run(main())
-          PY
-          then
-            echo "RESULT=SUCCESS" >> "$GITHUB_OUTPUT"
-
-            {
-              echo "## Public MCP Test"
-              echo ""
-              echo "**DNS:** SUCCESS"
-              echo ""
-              echo "**MCP initialization:** SUCCESS"
-              echo ""
-              echo "**Tools received:** 14"
-            } >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "RESULT=FAILED" >> "$GITHUB_OUTPUT"
-
-            echo "Public MCP test failed."
-            echo "Tunnel will remain running."
-
-            tail -n 100 logs/mcp-server.log || true
-            tail -n 100 logs/cloudflared-mcp.log || true
-
-            {
-              echo "## Public MCP Test"
-              echo ""
-              echo "**Result:** FAILED"
-              echo ""
-              echo "See the step log for details."
-            } >> "$GITHUB_STEP_SUMMARY"
-
-            exit 1
-          fi
-
-
-      # ==========================================
-      # 12. FINAL MCP STATUS
-      # ==========================================
-
-      - name: MCP Final Status
+      - name: Show Tunnel Logs
         if: always()
-        shell: bash
-        env:
-          PUBLIC_RESULT: ${{ steps.public_test.outputs.RESULT }}
         run: |
-          set -uo pipefail
+          echo "===== MCP SERVER ====="
+          tail -n 80 logs/mcp.log 2>/dev/null || true
 
-          echo "======================================"
-          echo "MCP FINAL STATUS"
-          echo "======================================"
+          echo "===== CLOUDFLARED ====="
+          tail -n 100 logs/cloudflared-mcp.log 2>/dev/null || true
 
-          echo "MCP URL:"
-          cat MCP_URL.txt || true
-
-          echo ""
-          echo "MCP PID:"
-          cat mcp-server.pid || true
-
-          echo ""
-          echo "Cloudflare PID:"
-          cat cloudflared-mcp.pid || true
-
-          echo ""
-          echo "Public test:"
-          echo "${PUBLIC_RESULT:-NOT_COMPLETED}"
-
-          echo ""
-          echo "Cloudflare processes:"
-
-          pgrep -af 'cloudflared tunnel' || true
-
-          echo ""
-          echo "MCP processes:"
-
-          pgrep -af 'mcp_server.py' || true
-
-          echo ""
-          echo "MCP server log:"
-
-          tail -n 60 logs/mcp-server.log || true
-
-          echo ""
-          echo "Cloudflare tunnel log:"
-
-          tail -n 60 logs/cloudflared-mcp.log || true
-
-          echo ""
-          echo "======================================"
-          echo "ONE MCP TUNNEL CONFIGURED"
-          echo "======================================"
-
-
-      # ==========================================
-      # 13. KEEP ONLY MCP RUNNING
-      # NO DEBUG ACTION
-      # NO SECOND TUNNEL
-      # ==========================================
-
-      - name: Keep MCP Tunnel Alive
-        shell: bash
+      - name: Keep Runner Alive
         run: |
-          set -euo pipefail
-
-          TUNNEL_PID=$(cat cloudflared-mcp.pid)
-          MCP_PID=$(cat mcp-server.pid)
-
-          echo "======================================"
-          echo "MCP SERVICE ACTIVE"
-          echo "======================================"
-
-          echo "MCP URL:"
-          cat MCP_URL.txt
-
-          echo ""
-          echo "Tunnel PID: $TUNNEL_PID"
-          echo "MCP PID: $MCP_PID"
-
-          echo ""
-          echo "Only one Cloudflare tunnel is running."
-          echo "Destination: 127.0.0.1:8000"
-          echo "Endpoint: /mcp"
+          echo "Linux MCP is running."
+          echo "Public URL: $MCP_URL"
 
           while true; do
-
-            if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
-              echo "Cloudflare MCP tunnel stopped."
-              tail -n 100 logs/cloudflared-mcp.log
+            if ! kill -0 "$(cat mcp.pid)" 2>/dev/null; then
+              echo "MCP server stopped"
               exit 1
             fi
 
-            if ! kill -0 "$MCP_PID" 2>/dev/null; then
-              echo "MCP server stopped."
-              tail -n 100 logs/mcp-server.log
+            if ! kill -0 "$(cat cloudflared-mcp.pid)" 2>/dev/null; then
+              echo "Cloudflare tunnel stopped"
               exit 1
             fi
 
-            sleep 30
+            sleep 60
           done

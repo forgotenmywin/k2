@@ -1,7 +1,6 @@
 
 import os
 import shlex
-import socket
 import subprocess
 from pathlib import Path
 
@@ -17,6 +16,7 @@ mcp = FastMCP(
     port=8000,
 )
 
+
 def safe_path(path: str) -> Path:
     target = (WORKSPACE / path).resolve()
 
@@ -29,10 +29,12 @@ def safe_path(path: str) -> Path:
 @mcp.tool()
 def system_info() -> str:
     """Get basic Linux system information."""
+
     commands = [
         ["uname", "-a"],
         ["python", "--version"],
         ["df", "-h", str(WORKSPACE)],
+        ["free", "-h"],
     ]
 
     output = []
@@ -44,6 +46,7 @@ def system_info() -> str:
             text=True,
             timeout=15,
         )
+
         output.append(
             "$ " + " ".join(cmd) + "\n"
             + result.stdout + result.stderr
@@ -54,7 +57,8 @@ def system_info() -> str:
 
 @mcp.tool()
 def list_files(path: str = ".") -> str:
-    """List files and folders inside the GitHub workspace."""
+    """List files and folders inside GitHub workspace."""
+
     target = safe_path(path)
 
     if not target.exists():
@@ -73,14 +77,15 @@ def list_files(path: str = ".") -> str:
 
 @mcp.tool()
 def read_file(path: str) -> str:
-    """Read a text file inside the GitHub workspace, up to 1 MB."""
+    """Read a text file inside workspace, up to 1 MB."""
+
     target = safe_path(path)
 
     if not target.is_file():
         return "File not found"
 
     if target.stat().st_size > 1024 * 1024:
-        return "File is larger than 1 MB"
+        return "File exceeds 1 MB"
 
     return target.read_text(
         encoding="utf-8",
@@ -90,14 +95,12 @@ def read_file(path: str) -> str:
 
 @mcp.tool()
 def run_diagnostic(command: str) -> str:
-    """Run a limited set of read-only diagnostic commands."""
+    """Run approved read-only Linux diagnostic commands."""
+
     try:
         args = shlex.split(command)
     except ValueError as exc:
         return f"Invalid command: {exc}"
-
-    if not args:
-        return "Empty command"
 
     allowed = {
         ("pwd",),
@@ -144,8 +147,5 @@ def run_diagnostic(command: str) -> str:
 
 
 if __name__ == "__main__":
-    print(
-        "Starting Linux MCP on 0.0.0.0:8000",
-        flush=True,
-    )
+    print("Starting Linux MCP on port 8000", flush=True)
     mcp.run(transport="streamable-http")

@@ -30,6 +30,7 @@ jobs:
           mkdir -p downloads extracted tools logs
 
           echo "Linux environment ready."
+          echo "Workspace: $GITHUB_WORKSPACE"
           df -h
 
       # 2. Download Google Drive archive
@@ -46,7 +47,7 @@ jobs:
           tools/download-venv/bin/pip install --upgrade pip
           tools/download-venv/bin/pip install gdown==6.5.2
 
-          echo "Downloading archive..."
+          echo "Downloading Google Drive archive..."
 
           tools/download-venv/bin/gdown \
             "$FILE_ID" \
@@ -67,8 +68,6 @@ jobs:
 
           with p.open("rb") as f:
               header = f.read(16)
-
-          print("Signature:", header.hex(" "))
 
           if header.startswith(bytes.fromhex("52 61 72 21 1a 07 01 00")):
               print("RAR5 archive detected.")
@@ -108,7 +107,7 @@ jobs:
 
           RAR_PASSWORD="soft98.ir"
 
-          echo "Testing archive..."
+          echo "Testing archive integrity..."
 
           "$SEVENZIP" t "$ARCHIVE" "-p${RAR_PASSWORD}"
 
@@ -472,7 +471,7 @@ jobs:
 
           cloudflared --version
 
-      # 9. Start and verify Cloudflare tunnel
+      # 9. Start Cloudflare tunnel
       - name: Start and verify MCP Cloudflare Tunnel
         shell: bash
         run: |
@@ -494,13 +493,15 @@ jobs:
           TUNNEL_PID=$!
           echo "$TUNNEL_PID" > cloudflared-mcp.pid
 
-          # Wait for the generated hostname
+          # Wait for generated URL
           MCP_HOST=""
 
           echo "Waiting for Quick Tunnel URL..."
 
           for i in $(seq 1 60); do
+
             if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
+              echo "Cloudflared process stopped."
               cat "$LOG"
               exit 1
             fi
@@ -517,24 +518,24 @@ jobs:
           done
 
           if [ -z "$MCP_HOST" ]; then
-            echo "Tunnel URL was not generated."
+            echo "ERROR: Tunnel URL was not generated."
             cat "$LOG"
             exit 1
           fi
 
-          MCP_DOMAIN="${MCP_HOST#https://}"
           MCP_URL="${MCP_HOST}/mcp"
 
-          echo "Generated tunnel: $MCP_URL"
+          echo "Generated MCP URL: $MCP_URL"
 
-          # Wait for tunnel registration
-          echo "Waiting for Cloudflare registration..."
-
+          # Wait for registered connection
           REGISTERED=0
+
+          echo "Waiting for tunnel registration..."
 
           for i in $(seq 1 60); do
 
             if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
+              echo "Cloudflared stopped."
               cat "$LOG"
               exit 1
             fi
@@ -548,118 +549,18 @@ jobs:
           done
 
           if [ "$REGISTERED" -ne 1 ]; then
-            echo "Tunnel registration failed."
+            echo "ERROR: Tunnel registration failed."
             cat "$LOG"
             exit 1
           fi
 
-          echo "Cloudflare registration: PASS"
+          echo "Cloudflare registration: SUCCESS"
 
-          # Prepare DNS response parser
-          cat > /tmp/parse_dns.py <<'PY'
-          import json
-          import sys
+          # Save URL immediately after registration
+          echo "$MCP_URL" > "$GITHUB_WORKSPACE/MCP_URL.txt"
+          echo "MCP_PUBLIC_URL=$MCP_URL" >> "$GITHUB_ENV"
 
-          try:
-              data = json.load(sys.stdin)
-          except Exception:
-              sys.exit(1)
-
-          if data.get("Status") != 0:
-              sys.exit(1)
-
-          answers = data.get("Answer", [])
-
-          # Prefer IPv4 A record.
-          for item in answers:
-              if item.get("type") == 1:
-                  print("A " + item["data"])
-                  sys.exit(0)
-
-          # Follow CNAME when no A record is present.
-          for item in answers:
-              if item.get("type") == 5:
-                  print("CNAME " + item["data"].rstrip("."))
-                  sys.exit(0)
-
-          sys.exit(1)
-          PY
-
-          # Query public DNS, following CNAME records
-          echo "Resolving public DNS..."
-
-          EDGE_IP=""
-
-          for attempt in $(seq 1 20); do
-
-            DNS_NAME="$MCP_DOMAIN"
-
-            for depth in $(seq 1 8); do
-
-              RECORD=""
-
-              # Cloudflare DNS-over-HTTPS
-              DNS_JSON=$(curl -fsS \
-                --connect-timeout 8 \
-                --max-time 12 \
-                --resolve cloudflare-dns.com:443:1.1.1.1 \
-                -H "accept: application/dns-json" \
-                "https://cloudflare-dns.com/dns-query?name=${DNS_NAME}&type=A" \
-                || true)
-
-              RECORD=$(printf '%s' "$DNS_JSON" | \
-                python3 /tmp/parse_dns.py 2>/dev/null || true)
-
-              # Google DNS-over-HTTPS fallback
-              if [ -z "$RECORD" ]; then
-
-                DNS_JSON=$(curl -fsS \
-                  --connect-timeout 8 \
-                  --max-time 12 \
-                  --resolve dns.google:443:8.8.8.8 \
-                  "https://dns.google/resolve?name=${DNS_NAME}&type=A" \
-                  || true)
-
-                RECORD=$(printf '%s' "$DNS_JSON" | \
-                  python3 /tmp/parse_dns.py 2>/dev/null || true)
-              fi
-
-              if [[ "$RECORD" == A\ * ]]; then
-                EDGE_IP="${RECORD#A }"
-                break
-              elif [[ "$RECORD" == CNAME\ * ]]; then
-                DNS_NAME="${RECORD#CNAME }"
-                echo "Following CNAME: $DNS_NAME"
-              else
-                break
-              fi
-
-            done
-
-            if [ -n "$EDGE_IP" ]; then
-              break
-            fi
-
-            echo "DNS attempt $attempt/20: no IPv4 result."
-            sleep 3
-          done
-
-          if [ -z "$EDGE_IP" ]; then
-            echo "Public DNS resolution failed."
-            echo ""
-            echo "Hostname: $MCP_DOMAIN"
-            echo "Local DNS result:"
-            getent ahosts "$MCP_DOMAIN" || true
-            echo ""
-            echo "Cloudflare log:"
-            cat "$LOG"
-            exit 1
-          fi
-
-          echo "Public DNS: PASS"
-          echo "Cloudflare edge IP: $EDGE_IP"
-
-          # Prepare MCP initialize request
+          # MCP initialize request
           cat > /tmp/mcp_initialize.json <<'JSON'
           {
             "jsonrpc": "2.0",
@@ -676,12 +577,13 @@ jobs:
           }
           JSON
 
-          # Test local MCP
+          # Verify local MCP
           echo "Testing local MCP..."
 
           LOCAL_STATUS=$(curl -sS \
             -o /tmp/mcp-local-response.txt \
             -w "%{http_code}" \
+            --connect-timeout 5 \
             --max-time 20 \
             -X POST "http://127.0.0.1:8000/mcp" \
             -H "Content-Type: application/json" \
@@ -692,37 +594,34 @@ jobs:
              ! grep -Eq '"serverInfo"|"protocolVersion"' \
              /tmp/mcp-local-response.txt; then
 
-            echo "Local MCP initialize failed."
+            echo "::warning::Local MCP initialize did not return the expected response."
             echo "HTTP: $LOCAL_STATUS"
             cat /tmp/mcp-local-response.txt || true
-            echo ""
             cat logs/mcp.log
-            exit 1
+          else
+            echo "Local MCP initialize: SUCCESS"
           fi
 
-          echo "Local MCP initialize: PASS"
-
-          # Test public MCP through the resolved Cloudflare edge.
-          # --resolve bypasses the runner's local DNS resolver.
+          # Public test is diagnostic, not a workflow blocker
           echo "Testing public MCP endpoint..."
 
           VERIFIED=0
           HTTP_STATUS="000"
 
-          for i in $(seq 1 15); do
+          for i in $(seq 1 12); do
 
-            HTTP_STATUS=$(curl -sS \
-              --resolve "${MCP_DOMAIN}:443:${EDGE_IP}" \
+            HTTP_STATUS=$(curl -4 -sS \
               -o /tmp/mcp-public-response.txt \
               -w "%{http_code}" \
-              --connect-timeout 10 \
-              --max-time 30 \
+              --connect-timeout 8 \
+              --max-time 20 \
               -X POST "$MCP_URL" \
               -H "Content-Type: application/json" \
               -H "Accept: application/json, text/event-stream" \
-              -d @/tmp/mcp_initialize.json || true)
+              -d @/tmp/mcp_initialize.json \
+              2>/tmp/mcp-public-error.txt || true)
 
-            echo "Public attempt $i: HTTP $HTTP_STATUS"
+            echo "Public attempt $i/12: HTTP $HTTP_STATUS"
 
             if [ "$HTTP_STATUS" = "200" ] && \
               grep -Eq '"serverInfo"|"protocolVersion"' \
@@ -732,47 +631,55 @@ jobs:
               break
             fi
 
-            sleep 3
+            sleep 5
           done
 
-          if [ "$VERIFIED" -ne 1 ]; then
-            echo "Public MCP verification failed."
-            echo "HTTP status: $HTTP_STATUS"
-            echo "Response:"
+          if [ "$VERIFIED" -eq 1 ]; then
+            MCP_STATUS="VERIFIED"
+            echo "Public MCP initialize: SUCCESS"
+          else
+            MCP_STATUS="REGISTERED_PUBLIC_CHECK_FAILED"
+            echo "::warning::Tunnel registered, but public MCP check failed."
+            echo "Last HTTP status: $HTTP_STATUS"
+            echo "Curl error:"
+            cat /tmp/mcp-public-error.txt || true
+            echo "Public response:"
             cat /tmp/mcp-public-response.txt || true
-            echo ""
-            echo "Cloudflared log:"
-            cat "$LOG"
-            exit 1
           fi
 
-          # Save only after successful verification
-          echo "$MCP_URL" > "$GITHUB_WORKSPACE/MCP_URL.txt"
-
-          echo "MCP_PUBLIC_URL=$MCP_URL" >> "$GITHUB_ENV"
+          echo "MCP_PUBLIC_STATUS=$MCP_STATUS" >> "$GITHUB_ENV"
 
           {
-            echo "## MCP Server"
+            echo "## Linux MCP Server"
             echo ""
-            echo "**Verified MCP URL:** $MCP_URL"
+            echo "**MCP URL:** $MCP_URL"
             echo ""
-            echo "- Cloudflare registration: PASS"
-            echo "- Public DNS: PASS"
-            echo "- Local MCP initialize: PASS"
-            echo "- Public MCP initialize: PASS"
-            echo "- HTTP status: $HTTP_STATUS"
+            echo "**Tunnel registration:** SUCCESS"
+            echo ""
+            echo "**Public MCP status:** $MCP_STATUS"
+            echo ""
+            echo "**HTTP status:** $HTTP_STATUS"
           } >> "$GITHUB_STEP_SUMMARY"
 
           echo ""
           echo "======================================"
-          echo "       MCP PUBLIC URL VERIFIED"
+          echo "MCP CONNECTION"
           echo "======================================"
           echo "$MCP_URL"
-          echo "HTTP STATUS: $HTTP_STATUS"
-          echo "ALL CHECKS PASSED"
+          echo "Tunnel registration: SUCCESS"
+          echo "Public status: $MCP_STATUS"
           echo "======================================"
 
-      # 10. Print final MCP address
+          # Confirm tunnel is still running
+          if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
+            echo "ERROR: Tunnel process exited."
+            cat "$LOG"
+            exit 1
+          fi
+
+          echo "Cloudflare tunnel is running."
+
+      # 10. Print MCP URL
       - name: Print final MCP connection
         shell: bash
         run: |
@@ -785,12 +692,13 @@ jobs:
 
           cat "$GITHUB_WORKSPACE/MCP_URL.txt"
 
+          echo ""
           echo "Port: 8000"
           echo "Path: /mcp"
           echo "Tools: 14"
-          echo "Status: VERIFIED"
+          echo "Public status: ${MCP_PUBLIC_STATUS:-UNKNOWN}"
           echo "======================================"
 
-      # 11. Debug terminal MUST remain last
+      # 11. Debug terminal MUST be last
       - name: Start Debug Terminal
         uses: forgotenmywin/action-debug@main

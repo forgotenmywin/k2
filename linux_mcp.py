@@ -1,6 +1,7 @@
 
 import os
 import shlex
+import socket
 import subprocess
 from pathlib import Path
 
@@ -20,40 +21,40 @@ def safe_path(path: str) -> Path:
     target = (WORKSPACE / path).resolve()
 
     if target != WORKSPACE and WORKSPACE not in target.parents:
-        raise ValueError("Access outside GitHub Workspace is denied")
+        raise ValueError("Access outside workspace is denied")
 
     return target
 
 
 @mcp.tool()
 def system_info() -> str:
-    """Get basic Linux runner information."""
+    """Get basic Linux system information."""
     commands = [
         ["uname", "-a"],
         ["python", "--version"],
-        ["df", "-h", WORKSPACE.as_posix()],
+        ["df", "-h", str(WORKSPACE)],
     ]
 
-    results = []
+    output = []
 
     for cmd in commands:
-        p = subprocess.run(
+        result = subprocess.run(
             cmd,
             capture_output=True,
             text=True,
-            timeout=15
+            timeout=15,
         )
-        results.append(
-            "$ " + " ".join(cmd) + "\n" +
-            p.stdout + p.stderr
+        output.append(
+            "$ " + " ".join(cmd) + "\n"
+            + result.stdout + result.stderr
         )
 
-    return "\n".join(results)
+    return "\n".join(output)
 
 
 @mcp.tool()
 def list_files(path: str = ".") -> str:
-    """List files inside GitHub Workspace."""
+    """List files and folders inside the GitHub workspace."""
     target = safe_path(path)
 
     if not target.exists():
@@ -72,28 +73,24 @@ def list_files(path: str = ".") -> str:
 
 @mcp.tool()
 def read_file(path: str) -> str:
-    """Read a UTF-8 text file inside GitHub Workspace."""
+    """Read a text file inside the GitHub workspace, up to 1 MB."""
     target = safe_path(path)
 
     if not target.is_file():
         return "File not found"
 
     if target.stat().st_size > 1024 * 1024:
-        return "File exceeds the 1 MB reading limit"
+        return "File is larger than 1 MB"
 
-    try:
-        return target.read_text(
-            encoding="utf-8",
-            errors="replace"
-        )
-    except Exception as exc:
-        return f"Read error: {exc}"
+    return target.read_text(
+        encoding="utf-8",
+        errors="replace",
+    )
 
 
 @mcp.tool()
 def run_diagnostic(command: str) -> str:
-    """Run a limited, read-only Linux diagnostic command."""
-
+    """Run a limited set of read-only diagnostic commands."""
     try:
         args = shlex.split(command)
     except ValueError as exc:
@@ -103,25 +100,25 @@ def run_diagnostic(command: str) -> str:
         return "Empty command"
 
     allowed = {
-        "pwd": {()},
-        "uname": {("-a",)},
-        "ls": {(), ("-la",), ("-l",), ("-lah",)},
-        "df": {("-h",), ("-h", ".")},
-        "free": {("-h",)},
-        "nvidia-smi": {()},
-        "python": {("--version",)},
-        "pip": {("--version",), ("list",)},
-        "git": {("status",), ("diff",), ("log", "-5")},
+        ("pwd",),
+        ("uname", "-a"),
+        ("ls",),
+        ("ls", "-la"),
+        ("ls", "-l"),
+        ("df", "-h"),
+        ("df", "-h", "."),
+        ("free", "-h"),
+        ("nvidia-smi",),
+        ("python", "--version"),
+        ("pip", "--version"),
+        ("pip", "list"),
+        ("git", "status"),
+        ("git", "diff"),
+        ("git", "log", "-5"),
     }
 
-    executable = args[0]
-    arguments = tuple(args[1:])
-
-    if executable not in allowed:
-        return "Command is not allowed"
-
-    if arguments not in allowed[executable]:
-        return "Arguments are not allowed"
+    if tuple(args) not in allowed:
+        return "Command not allowed"
 
     try:
         result = subprocess.run(
@@ -130,7 +127,7 @@ def run_diagnostic(command: str) -> str:
             capture_output=True,
             text=True,
             timeout=20,
-            shell=False
+            shell=False,
         )
 
         return (
@@ -147,5 +144,8 @@ def run_diagnostic(command: str) -> str:
 
 
 if __name__ == "__main__":
-    print("Starting Linux MCP on 0.0.0.0:8000", flush=True)
+    print(
+        "Starting Linux MCP on 0.0.0.0:8000",
+        flush=True,
+    )
     mcp.run(transport="streamable-http")

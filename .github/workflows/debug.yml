@@ -677,7 +677,10 @@ jobs:
           }
 
           selected = None
-          max_tunnel_attempts = 5
+          # Quick Tunnel hostnames can take about two minutes to appear in DNS.
+          # Keep each created tunnel alive for a full four-minute DNS/MCP window.
+          # Do not rotate hostnames every 45 seconds: that kills the tunnel too early.
+          max_tunnel_attempts = 2
 
           for tunnel_attempt in range(1, max_tunnel_attempts + 1):
               log = logs / f"cloudflared-mcp-{tunnel_attempt}.log"
@@ -735,15 +738,16 @@ jobs:
 
               print("Cloudflare registered hostname:", host)
 
-              # Check public DNS for 45 seconds. If the hostname has no public
-              # records, stop this Quick Tunnel and request a different hostname.
-              for dns_attempt in range(1, 10):
+              # Cloudflare's own recent component tests allow up to four minutes
+              # for a fresh Quick Tunnel hostname to become publicly resolvable.
+              # Keep this SAME tunnel and hostname alive throughout that window.
+              for dns_attempt in range(1, 25):
                   if proc.poll() is not None:
                       print("cloudflared exited during public DNS check.")
                       break
 
                   ipv4, ipv6, diagnostics = public_dns(host)
-                  print(f"DNS check {dns_attempt}/9 for {host}")
+                  print(f"DNS/MCP readiness check {dns_attempt}/24 for {host}")
                   print("Public IPv4:", ipv4)
                   print("Public IPv6:", ipv6)
 
@@ -780,13 +784,15 @@ jobs:
 
                   for item in diagnostics[-6:]:
                       print(item)
-                  time.sleep(5)
+                  if not addresses:
+                      print("DNS is not published yet; keeping this exact tunnel alive.")
+                  time.sleep(10)
 
               if selected:
                   break
 
-              print("This Quick Tunnel did not pass public DNS/MCP verification.")
-              print("Stopping it and requesting a fresh Quick Tunnel hostname.")
+              print("This Quick Tunnel did not pass the full four-minute public DNS/MCP window.")
+              print("Stopping it before the single final fresh-hostname retry.")
               stop_process(proc)
               print(log.read_text(errors="replace")[-4000:])
 

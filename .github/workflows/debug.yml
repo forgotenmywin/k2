@@ -9,60 +9,172 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Start Debug Terminal
-        uses: forgotenmywin/action-debug@main
 
-      - name: Install Dependencies
+      # 1. Download Google Drive file
+      - name: Download Google Drive File
         run: |
-          sudo apt-get update
-          sudo apt-get install -y curl npm
+          python -m pip install -q gdown
+
+          mkdir -p "$GITHUB_WORKSPACE/downloads"
+
+          gdown --fuzzy \
+            "https://drive.google.com/file/d/15p2lWWx3xWx-8SthasWbFbyj284FY0Ph/view?usp=drivesdk" \
+            -O "$GITHUB_WORKSPACE/downloads/google_drive_file"
+
+          echo "Google Drive download completed"
+          ls -lh "$GITHUB_WORKSPACE/downloads"
+
+      # 2. Install MCP dependencies
+      - name: Install Linux MCP
+        run: |
+          python -m pip install -q mcp
 
           curl -L \
             https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
-            -o /usr/local/bin/cloudflared
+            -o /tmp/cloudflared
 
-          sudo chmod +x /usr/local/bin/cloudflared
+          sudo install /tmp/cloudflared /usr/local/bin/cloudflared
 
-      - name: Start Linux MCP
+      # 3. Create Linux MCP server
+      - name: Create Linux MCP Server
         run: |
-          npm install -g expose-files-mcp
+          cat > "$GITHUB_WORKSPACE/linux_mcp.py" <<'PY'
+          import os
+          import subprocess
+          from pathlib import Path
+          from mcp.server.fastmcp import FastMCP
 
-          npx expose-files-mcp \
-            --transport http \
-            --port 8787 \
-            --public \
-            --provider cloudflared \
-            --root / \
-            --files read-write \
-            > /tmp/mcp.log 2>&1 &
+          mcp = FastMCP(
+              "Linux Runner MCP",
+              host="0.0.0.0",
+              port=8787
+          )
 
-          echo "Waiting for MCP..."
-          sleep 10
+          @mcp.tool()
+          def run_command(command: str) -> str:
+              """Execute a Linux shell command."""
+              result = subprocess.run(
+                  command,
+                  shell=True,
+                  executable="/bin/bash",
+                  capture_output=True,
+                  text=True,
+                  timeout=300
+              )
+              return (
+                  f"EXIT CODE: {result.returncode}\n"
+                  f"STDOUT:\n{result.stdout[-20000:]}\n"
+                  f"STDERR:\n{result.stderr[-10000:]}"
+              )
 
-          cloudflared tunnel \
+          @mcp.tool()
+          def list_files(path: str = "/") -> str:
+              """List files and directories."""
+              p = Path(path)
+              return "\n".join(
+                  f"{'DIR ' if x.is_dir() else 'FILE'} {x}"
+                  for x in p.iterdir()
+              )
+
+          @mcp.tool()
+          def read_file(path: str) -> str:
+              """Read a text file."""
+              return Path(path).read_text(errors="replace")[:50000]
+
+          @mcp.tool()
+          def write_file(path: str, content: str) -> str:
+              """Write content to a file."""
+              p = Path(path)
+              p.parent.mkdir(parents=True, exist_ok=True)
+              p.write_text(content)
+              return f"Written: {p}"
+
+          @mcp.tool()
+          def system_info() -> str:
+              """Get Linux system information."""
+              commands = [
+                  "uname -a",
+                  "whoami",
+                  "df -h",
+                  "free -h",
+                  "lscpu",
+                  "nvidia-smi"
+              ]
+              output = []
+              for cmd in commands:
+                  r = subprocess.run(
+                      cmd, shell=True, capture_output=True, text=True
+                  )
+                  output.append(f"$ {cmd}\n{r.stdout or r.stderr}")
+              return "\n".join(output)
+
+          if __name__ == "__main__":
+              mcp.run(transport="streamable-http")
+          PY
+
+      # 4. Start MCP BEFORE Debug Terminal
+      - name: Start MCP Server
+        run: |
+          cd "$GITHUB_WORKSPACE"
+
+          nohup python linux_mcp.py \
+            > /tmp/linux-mcp.log 2>&1 &
+
+          echo $! > /tmp/linux-mcp.pid
+
+          for i in $(seq 1 30); do
+            if curl -s -o /dev/null \
+              http://127.0.0.1:8787/mcp; then
+              echo "MCP HTTP endpoint is responding"
+              break
+            fi
+            sleep 2
+          done
+
+          if ! kill -0 "$(cat /tmp/linux-mcp.pid)" 2>/dev/null; then
+            cat /tmp/linux-mcp.log
+            exit 1
+          fi
+
+          # Start public Cloudflare tunnel
+          nohup cloudflared tunnel \
             --url http://127.0.0.1:8787 \
             > /tmp/cloudflared.log 2>&1 &
 
-          echo "Waiting for public URL..."
-
           for i in $(seq 1 60); do
-            URL=$(grep -oE 'https://[-a-zA-Z0-9.]+\.trycloudflare\.com' \
+            URL=$(grep -oE \
+              'https://[-a-zA-Z0-9.]+\.trycloudflare\.com' \
               /tmp/cloudflared.log | head -1)
 
             if [ -n "$URL" ]; then
               echo ""
               echo "======================================"
-              echo "LINUX MCP SERVER"
-              echo "$URL/mcp"
+              echo "LINUX MCP IS ONLINE"
+              echo "MCP URL: $URL/mcp"
               echo "======================================"
+
+              echo "## Linux MCP Server" >> "$GITHUB_STEP_SUMMARY"
+              echo "$URL/mcp" >> "$GITHUB_STEP_SUMMARY"
               break
             fi
 
             sleep 2
           done
 
-          echo "Runner is ready"
+          if [ -z "$URL" ]; then
+            echo "Cloudflare tunnel failed"
+            cat /tmp/cloudflared.log
+            exit 1
+          fi
 
+      # 5. Start original Debug Terminal AFTER MCP
+      - name: Start Debug Terminal
+        uses: forgotenmywin/action-debug@main
+
+      # 6. Keep Runner alive
+      - name: Wait
+        run: |
+          echo "Runner is ready"
           while true; do
             sleep 60
           done

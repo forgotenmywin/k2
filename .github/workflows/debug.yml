@@ -13,140 +13,130 @@ jobs:
     timeout-minutes: 360
 
     steps:
-      - name: Start Debug Runner
-        uses: forgotenmywin/action-debug@main
-
-      - name: Install Linux Dependencies
+      - name: Prepare Linux
         shell: bash
         run: |
-          set -Eeuo pipefail
-
-          sudo apt-get update
+          set -e
+          sudo apt-get update -y
           sudo apt-get install -y \
-            python3 \
-            python3-venv \
-            python3-pip \
-            curl \
-            wget \
-            file \
-            procps \
-            p7zip-full
+            curl wget file procps python3 python3-venv \
+            python3-pip xz-utils tar ca-certificates
 
-          mkdir -p downloads extracted
+          mkdir -p "$GITHUB_WORKSPACE/downloads"
+          mkdir -p "$GITHUB_WORKSPACE/extracted"
+          mkdir -p "$GITHUB_WORKSPACE/logs"
+          mkdir -p "$GITHUB_WORKSPACE/tools"
 
-          echo "=== SYSTEM ==="
-          uname -a
+          echo "Workspace ready"
           df -h
-          echo "Dependencies installed."
 
-      - name: Install 7-Zip
+      - name: Download Google Drive archive
         shell: bash
         run: |
-          set -Eeuo pipefail
-
-          if ! command -v 7zz >/dev/null 2>&1; then
-            if ! command -v 7z >/dev/null 2>&1; then
-              echo "7-Zip executable not found."
-              exit 1
-            fi
-            SEVENZIP="7z"
-          else
-            SEVENZIP="7zz"
-          fi
-
-          echo "$SEVENZIP" > /tmp/7zip-command
-          "$SEVENZIP" | head -3 || true
-
-      - name: Download Google Drive Archive
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-
-          python3 -m pip install \
-            --user \
-            --break-system-packages \
-            gdown
+          set -e
 
           DRIVE_URL="https://drive.google.com/file/d/15p2lWWx3xWx-8SthasWbFbyj284FY0Ph/view?usp=drivesdk"
+          ARCHIVE="$GITHUB_WORKSPACE/downloads/archive.rar"
 
-          mkdir -p downloads
+          python3 -m venv "$GITHUB_WORKSPACE/tools/download-venv"
+          "$GITHUB_WORKSPACE/tools/download-venv/bin/pip" install --upgrade pip
+          "$GITHUB_WORKSPACE/tools/download-venv/bin/pip" install gdown
 
-          gdown "$DRIVE_URL" \
-            -O downloads/drive_file \
-            --continue \
-            --retries 3
+          echo "Downloading archive..."
+          "$GITHUB_WORKSPACE/tools/download-venv/bin/gdown" \
+            --fuzzy "$DRIVE_URL" \
+            -O "$ARCHIVE"
 
-          if [ ! -s downloads/drive_file ]; then
-            echo "Download failed or file is empty."
-            exit 1
-          fi
+          test -s "$ARCHIVE"
 
-          echo "=== DOWNLOADED FILE ==="
-          ls -lh downloads/drive_file
-          file downloads/drive_file
+          echo "Downloaded file:"
+          ls -lh "$ARCHIVE"
+          file "$ARCHIVE"
 
-          echo "=== DISK SPACE ==="
-          df -h .
+          python3 - "$ARCHIVE" <<'PY'
+          import sys
+          from pathlib import Path
 
-      - name: Extract RAR5 Archive
+          p = Path(sys.argv[1])
+          with p.open("rb") as f:
+              header = f.read(16)
+
+          print("File signature:", header.hex(" "))
+
+          if header.startswith(bytes.fromhex("52 61 72 21 1a 07 01 00")):
+              print("RAR5 archive detected.")
+          elif header.startswith(bytes.fromhex("52 61 72 21 1a 07 00")):
+              print("RAR4 archive detected.")
+          else:
+              raise SystemExit(
+                  "ERROR: Download is not a valid RAR archive. "
+                  "Google Drive may have returned an HTML page or an incomplete file."
+              )
+          PY
+
+      - name: Install 7-Zip and extract RAR5
         shell: bash
         run: |
-          set -Eeuo pipefail
+          set -e
 
-          ARCHIVE="$PWD/downloads/drive_file"
-          OUT="$PWD/extracted"
-          PASSWORD="soft98.ir"
-          SEVENZIP="$(cat /tmp/7zip-command)"
+          mkdir -p "$GITHUB_WORKSPACE/tools/7zip"
 
-          mkdir -p "$OUT"
+          curl -fL \
+            "https://www.7-zip.org/a/7z2409-linux-x64.tar.xz" \
+            -o /tmp/7zip.tar.xz
 
-          echo "=== TEST ARCHIVE ==="
+          tar -xJf /tmp/7zip.tar.xz \
+            -C "$GITHUB_WORKSPACE/tools/7zip"
 
-          "$SEVENZIP" t "$ARCHIVE" "-p$PASSWORD"
+          SEVENZIP="$GITHUB_WORKSPACE/tools/7zip/7zz"
+          chmod +x "$SEVENZIP"
 
-          echo "=== EXTRACT ARCHIVE ==="
+          "$SEVENZIP" i | head -n 8
 
+          ARCHIVE="$GITHUB_WORKSPACE/downloads/archive.rar"
+          OUT="$GITHUB_WORKSPACE/extracted"
+
+          # Archive password
+          RAR_PASSWORD="soft98.ir"
+
+          echo "Testing archive..."
+          "$SEVENZIP" t "$ARCHIVE" "-p${RAR_PASSWORD}"
+
+          echo "Extracting archive..."
           "$SEVENZIP" x "$ARCHIVE" \
-            "-o$OUT" \
-            "-p$PASSWORD" \
+            "-o${OUT}" \
+            "-p${RAR_PASSWORD}" \
             -y
 
-          echo "=== EXTRACTION SUMMARY ==="
-
-          echo "Files:"
-          find "$OUT" -type f | wc -l
-
-          echo "Directories:"
-          find "$OUT" -type d | wc -l
-
-          echo "Extracted size:"
+          echo "Extraction completed."
           du -sh "$OUT"
+          find "$OUT" -maxdepth 2 -type d | head -n 50
 
-          echo "Sample files:"
-          find "$OUT" -maxdepth 3 -type f | head -100
-
-          echo "Original archive preserved."
-
-      - name: Install FastMCP
+      - name: Install Python MCP dependencies
         shell: bash
         run: |
-          set -Eeuo pipefail
+          set -e
 
-          python3 -m venv .venv
+          python3 -m venv "$GITHUB_WORKSPACE/tools/mcp-venv"
 
-          . .venv/bin/activate
+          "$GITHUB_WORKSPACE/tools/mcp-venv/bin/pip" install --upgrade pip
 
-          pip install --upgrade pip
-          pip install fastmcp==4.2.10 psutil
+          "$GITHUB_WORKSPACE/tools/mcp-venv/bin/pip" install \
+            fastmcp==4.2.10 \
+            psutil
 
-          python -c "import fastmcp, psutil; print('FastMCP installation OK')"
-
-      - name: Create Linux MCP Server
+      - name: Create Linux MCP server
         shell: bash
         run: |
-          cat > server.py <<'PY'
+          set -e
+
+          cd "$GITHUB_WORKSPACE"
+
+          cat > mcp_server.py <<'PY'
           import os
-          import time
+          import sys
+          import json
+          import glob
           import socket
           import platform
           import subprocess
@@ -155,226 +145,206 @@ jobs:
           import psutil
           from fastmcp import FastMCP
 
-          ROOT = Path.cwd().resolve()
+          BASE = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+          DOWNLOADS = BASE / "downloads"
+          EXTRACTED = BASE / "extracted"
 
-          mcp = FastMCP(
-              name="Linux Remote MCP",
-              instructions="Remote Linux administration and file access."
-          )
+          mcp = FastMCP("Linux MCP Server")
 
-          def safe_path(path):
-              p = (ROOT / path).resolve()
-              if p != ROOT and ROOT not in p.parents:
-                  raise ValueError("Path outside workspace")
+          def run_command(command, timeout=60):
+              try:
+                  result = subprocess.run(
+                      command,
+                      shell=True,
+                      cwd=str(BASE),
+                      capture_output=True,
+                      text=True,
+                      timeout=timeout
+                  )
+                  return {
+                      "returncode": result.returncode,
+                      "stdout": result.stdout[-20000:],
+                      "stderr": result.stderr[-10000:]
+                  }
+              except Exception as e:
+                  return {"error": str(e)}
+
+          def safe_path(value):
+              p = (BASE / value).resolve()
+              if not p.is_relative_to(BASE):
+                  raise ValueError("Path outside workspace is not allowed")
               return p
 
-          @mcp.tool()
-          def terminal(command: str, timeout: int = 60) -> dict:
-              """Execute a Bash command."""
-              r = subprocess.run(
-                  command,
-                  shell=True,
-                  executable="/bin/bash",
-                  cwd=ROOT,
-                  capture_output=True,
-                  text=True,
-                  timeout=min(timeout, 300)
-              )
-              return {
-                  "returncode": r.returncode,
-                  "stdout": r.stdout[-30000:],
-                  "stderr": r.stderr[-15000:]
-              }
+          @mcp.tool
+          def terminal(command: str) -> str:
+              """Execute a Linux shell command in the workspace."""
+              return json.dumps(run_command(command, 120), ensure_ascii=False)
 
-          @mcp.tool()
-          def system_info() -> dict:
+          @mcp.tool
+          def system_info() -> str:
               """Get Linux system information."""
-              return {
+              return json.dumps({
                   "system": platform.system(),
                   "release": platform.release(),
-                  "architecture": platform.machine(),
+                  "version": platform.version(),
+                  "machine": platform.machine(),
+                  "python": sys.version,
+                  "cpu_count": os.cpu_count(),
                   "hostname": socket.gethostname(),
-                  "cpu_count": psutil.cpu_count(),
-                  "cpu_percent": psutil.cpu_percent(interval=1),
-                  "memory": psutil.virtual_memory()._asdict(),
-                  "disk": psutil.disk_usage(str(ROOT))._asdict(),
-                  "uptime_seconds": int(time.time() - psutil.boot_time())
-              }
+                  "memory": psutil.virtual_memory()._asdict()
+              }, ensure_ascii=False)
 
-          @mcp.tool()
-          def list_processes(limit: int = 100) -> list:
+          @mcp.tool
+          def list_processes() -> str:
               """List running processes."""
-              result = []
+              data = []
               for p in psutil.process_iter(
-                  ["pid", "name", "status", "cpu_percent"]
+                  ["pid", "name", "username", "status", "cpu_percent", "memory_percent"]
               ):
                   try:
-                      result.append(p.info)
-                  except (psutil.NoSuchProcess, psutil.AccessDenied):
+                      data.append(p.info)
+                  except Exception:
                       pass
-                  if len(result) >= min(limit, 500):
-                      break
-              return result
+              return json.dumps(data, ensure_ascii=False)
 
-          @mcp.tool()
-          def process_control(pid: int, action: str) -> dict:
-              """Terminate, kill, suspend or resume a process."""
-              p = psutil.Process(pid)
-              actions = {
-                  "terminate": p.terminate,
-                  "kill": p.kill,
-                  "suspend": p.suspend,
-                  "resume": p.resume
-              }
-              if action not in actions:
-                  raise ValueError("Invalid process action")
-              actions[action]()
-              return {"pid": pid, "action": action, "success": True}
+          @mcp.tool
+          def process_control(pid: int, action: str) -> str:
+              """Terminate or kill a process by PID."""
+              try:
+                  p = psutil.Process(pid)
+                  if action == "terminate":
+                      p.terminate()
+                  elif action == "kill":
+                      p.kill()
+                  else:
+                      return "Action must be terminate or kill"
+                  return f"Signal sent to PID {pid}"
+              except Exception as e:
+                  return str(e)
 
-          @mcp.tool()
-          def list_files(path: str = ".", recursive: bool = False) -> list:
-              """List files and directories inside workspace."""
-              p = safe_path(path)
-              items = p.rglob("*") if recursive else p.iterdir()
-              result = []
-              for x in items:
-                  try:
-                      result.append({
-                          "path": str(x.relative_to(ROOT)),
-                          "directory": x.is_dir(),
-                          "size": x.stat().st_size if x.is_file() else 0
-                      })
-                  except OSError:
-                      pass
-                  if len(result) >= 1000:
-                      break
-              return result
+          @mcp.tool
+          def list_files(path: str = ".") -> str:
+              """List files and folders inside the workspace."""
+              try:
+                  p = safe_path(path)
+                  if not p.exists():
+                      return "Path does not exist"
+                  if p.is_file():
+                      return str(p)
+                  return json.dumps([
+                      {
+                          "name": x.name,
+                          "type": "directory" if x.is_dir() else "file",
+                          "size": x.stat().st_size if x.is_file() else None
+                      }
+                      for x in p.iterdir()
+                  ], ensure_ascii=False)
+              except Exception as e:
+                  return str(e)
 
-          @mcp.tool()
-          def read_file(path: str, max_bytes: int = 100000) -> str:
-              """Read a text file."""
-              p = safe_path(path)
-              return p.read_bytes()[:min(max_bytes, 1000000)].decode(
-                  "utf-8", errors="replace"
-              )
+          @mcp.tool
+          def read_file(path: str) -> str:
+              """Read a text file inside the workspace."""
+              try:
+                  p = safe_path(path)
+                  return p.read_text(errors="replace")[:50000]
+              except Exception as e:
+                  return str(e)
 
-          @mcp.tool()
-          def write_file(path: str, content: str, append: bool = False) -> dict:
-              """Write or append to a text file."""
-              p = safe_path(path)
-              p.parent.mkdir(parents=True, exist_ok=True)
-              with p.open("a" if append else "w", encoding="utf-8") as f:
-                  f.write(content)
-              return {
-                  "path": str(p.relative_to(ROOT)),
-                  "success": True
-              }
+          @mcp.tool
+          def write_file(path: str, content: str) -> str:
+              """Write a text file inside the workspace."""
+              try:
+                  p = safe_path(path)
+                  p.parent.mkdir(parents=True, exist_ok=True)
+                  p.write_text(content)
+                  return f"Written: {p}"
+              except Exception as e:
+                  return str(e)
 
-          @mcp.tool()
-          def find_files(pattern: str, directory: str = ".", limit: int = 200) -> list:
-              """Search for files using a glob pattern."""
-              p = safe_path(directory)
-              return [
-                  str(x.relative_to(ROOT))
-                  for x in list(p.rglob(pattern))[:min(limit, 1000)]
-              ]
+          @mcp.tool
+          def find_files(root: str, pattern: str) -> str:
+              """Find files matching a glob pattern inside the workspace."""
+              try:
+                  p = safe_path(root)
+                  results = [
+                      str(x) for x in p.rglob(pattern)
+                  ][:1000]
+                  return json.dumps(results, ensure_ascii=False)
+              except Exception as e:
+                  return str(e)
 
-          @mcp.tool()
-          def network_info() -> dict:
-              """Get network interface information."""
-              return {
-                  "interfaces": {
+          @mcp.tool
+          def network_info() -> str:
+              """Get network interface and IP information."""
+              return json.dumps({
+                  "hostname": socket.gethostname(),
+                  "addresses": {
                       name: [
-                          {
-                              "address": a.address,
-                              "netmask": a.netmask,
-                              "family": str(a.family)
-                          }
-                          for a in addresses
+                          addr.address
+                          for addr in addresses
                       ]
                       for name, addresses in psutil.net_if_addrs().items()
-                  },
-                  "stats": {
-                      name: {
-                          "isup": s.isup,
-                          "speed": s.speed,
-                          "mtu": s.mtu
-                      }
-                      for name, s in psutil.net_if_stats().items()
                   }
-              }
+              }, ensure_ascii=False)
 
-          @mcp.tool()
-          def gpu_info() -> dict:
-              """Inspect available GPUs."""
-              r = subprocess.run(
-                  ["bash", "-lc",
-                   "nvidia-smi --query-gpu=name,memory.total "
-                   "--format=csv,noheader"],
-                  capture_output=True,
-                  text=True
-              )
-              return {
-                  "available": r.returncode == 0,
-                  "output": r.stdout or r.stderr
-              }
+          @mcp.tool
+          def gpu_info() -> str:
+              """Get NVIDIA GPU information if available."""
+              return json.dumps({
+                  "nvidia_smi": run_command("nvidia-smi", 20),
+                  "devices": run_command("ls -l /dev/nvidia* 2>/dev/null", 10)
+              }, ensure_ascii=False)
 
-          @mcp.tool()
-          def storage_info() -> dict:
-              """Get disk and filesystem information."""
-              return {
-                  "disk": psutil.disk_usage(str(ROOT))._asdict()
-              }
+          @mcp.tool
+          def storage_info() -> str:
+              """Get disk storage information."""
+              return run_command("df -h")
 
-          @mcp.tool()
-          def python_execute(code: str, timeout: int = 60) -> dict:
-              """Execute Python code in a separate process."""
-              r = subprocess.run(
-                  ["python3", "-c", code],
-                  cwd=ROOT,
-                  capture_output=True,
-                  text=True,
-                  timeout=min(timeout, 300)
-              )
-              return {
-                  "returncode": r.returncode,
-                  "stdout": r.stdout[-20000:],
-                  "stderr": r.stderr[-10000:]
-              }
-
-          @mcp.tool()
-          def downloads_directory() -> dict:
-              """Inspect downloaded and extracted files."""
-              result = {}
-              for name in ("downloads", "extracted"):
-                  p = ROOT / name
-                  result[name] = {
-                      "exists": p.exists(),
-                      "files": len(list(p.rglob("*"))) if p.exists() else 0,
-                      "size": sum(
-                          x.stat().st_size for x in p.rglob("*") if x.is_file()
-                      ) if p.exists() else 0
-                  }
-              return result
-
-          @mcp.tool()
-          def archive_info() -> dict:
-              """Inspect the downloaded archive."""
-              p = ROOT / "downloads" / "drive_file"
-              if not p.exists():
-                  return {"exists": False}
-              return {
-                  "exists": True,
-                  "size": p.stat().st_size,
-                  "file_type": subprocess.run(
-                      ["file", str(p)],
+          @mcp.tool
+          def python_execute(code: str) -> str:
+              """Execute Python code in the workspace."""
+              try:
+                  result = subprocess.run(
+                      [sys.executable, "-c", code],
+                      cwd=str(BASE),
                       capture_output=True,
-                      text=True
-                  ).stdout.strip()
-              }
+                      text=True,
+                      timeout=120
+                  )
+                  return json.dumps({
+                      "returncode": result.returncode,
+                      "stdout": result.stdout[-20000:],
+                      "stderr": result.stderr[-10000:]
+                  }, ensure_ascii=False)
+              except Exception as e:
+                  return str(e)
+
+          @mcp.tool
+          def downloads_directory() -> str:
+              """List downloaded files."""
+              return json.dumps([
+                  {
+                      "name": p.name,
+                      "size": p.stat().st_size
+                  }
+                  for p in DOWNLOADS.iterdir()
+                  if p.is_file()
+              ], ensure_ascii=False)
+
+          @mcp.tool
+          def archive_info() -> str:
+              """Inspect the downloaded archive."""
+              archive = DOWNLOADS / "archive.rar"
+              sevenzip = BASE / "tools" / "7zip" / "7zz"
+              if not archive.exists():
+                  return "Archive not found"
+              return run_command(
+                  f'"{sevenzip}" l "{archive}"',
+                  120
+              ).get("stdout", "")
 
           if __name__ == "__main__":
-              print("Linux MCP starting on port 8000", flush=True)
               mcp.run(
                   transport="http",
                   host="127.0.0.1",
@@ -384,107 +354,161 @@ jobs:
           PY
 
           echo "MCP server source created."
+          python3 -m py_compile mcp_server.py
 
-      - name: Start MCP Server
+      - name: Start and test MCP server
         shell: bash
         run: |
-          set -Eeuo pipefail
+          set -e
+          cd "$GITHUB_WORKSPACE"
 
-          nohup .venv/bin/python server.py \
-            > /tmp/mcp.log 2>&1 &
+          MCP_PY="$GITHUB_WORKSPACE/tools/mcp-venv/bin/python"
 
-          echo $! > /tmp/mcp.pid
+          nohup "$MCP_PY" "$GITHUB_WORKSPACE/mcp_server.py" \
+            > "$GITHUB_WORKSPACE/logs/mcp.log" 2>&1 \
+            < /dev/null &
+
+          echo $! > "$GITHUB_WORKSPACE/mcp.pid"
+
+          echo "Waiting for MCP server..."
 
           READY=0
-
-          for i in $(seq 1 40); do
-            if ! kill -0 "$(cat /tmp/mcp.pid)" 2>/dev/null; then
-              cat /tmp/mcp.log
-              exit 1
-            fi
-
-            CODE=$(curl -sS -o /dev/null \
-              -w "%{http_code}" \
-              http://127.0.0.1:8000/mcp || true)
-
-            if [ "$CODE" != "000" ]; then
+          for i in $(seq 1 45); do
+            if python3 - <<'PY'
+          import socket
+          s = socket.socket()
+          s.settimeout(2)
+          try:
+              s.connect(("127.0.0.1", 8000))
+              print("MCP TCP port is ready")
+              raise SystemExit(0)
+          except Exception:
+              raise SystemExit(1)
+          finally:
+              s.close()
+          PY
+            then
               READY=1
               break
             fi
-
             sleep 2
           done
 
           if [ "$READY" -ne 1 ]; then
-            cat /tmp/mcp.log
+            echo "MCP failed to start:"
+            cat logs/mcp.log
             exit 1
           fi
 
-          echo "MCP HTTP endpoint is responding."
-          cat /tmp/mcp.log
+          echo "MCP server is running on port 8000."
 
       - name: Install Cloudflare Tunnel
         shell: bash
         run: |
-          set -Eeuo pipefail
+          set -e
 
-          wget -q \
-            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb \
-            -O /tmp/cloudflared.deb
+          curl -fL \
+            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb" \
+            -o /tmp/cloudflared.deb
 
-          sudo dpkg -i /tmp/cloudflared.deb
+          sudo dpkg -i /tmp/cloudflared.deb || sudo apt-get install -f -y
 
-          cloudflared version
+          cloudflared --version
 
-      - name: Start Public MCP Tunnel
+      - name: Create MCP public tunnel and verify
         shell: bash
         run: |
-          set -Eeuo pipefail
+          set -e
+          cd "$GITHUB_WORKSPACE"
 
           nohup cloudflared tunnel \
             --no-autoupdate \
+            --protocol http2 \
             --url http://127.0.0.1:8000 \
-            --logfile /tmp/cloudflared.log \
-            > /tmp/cloudflared.out 2>&1 &
+            --logfile "$GITHUB_WORKSPACE/logs/cloudflared-mcp.log" \
+            > /dev/null 2>&1 \
+            < /dev/null &
 
-          echo $! > /tmp/cloudflared.pid
+          echo $! > "$GITHUB_WORKSPACE/cloudflared-mcp.pid"
 
-          URL=""
+          echo "Waiting for MCP Cloudflare tunnel..."
+
+          MCP_HOST=""
 
           for i in $(seq 1 60); do
-            URL=$(grep -hoE \
+            MCP_HOST=$(grep -Eo \
               'https://[a-zA-Z0-9.-]+\.trycloudflare\.com' \
-              /tmp/cloudflared.log 2>/dev/null | head -1 || true)
+              logs/cloudflared-mcp.log | head -n 1 || true)
 
-            if [ -n "$URL" ]; then
+            if [ -n "$MCP_HOST" ]; then
               break
             fi
 
             sleep 2
           done
 
-          if [ -z "$URL" ]; then
-            echo "Cloudflare tunnel failed."
-            cat /tmp/cloudflared.log
-            cat /tmp/cloudflared.out
+          if [ -z "$MCP_HOST" ]; then
+            echo "Cloudflare tunnel failed:"
+            cat logs/cloudflared-mcp.log
             exit 1
           fi
 
+          MCP_URL="${MCP_HOST}/mcp"
+
+          echo "MCP_PUBLIC_URL=$MCP_URL" >> "$GITHUB_ENV"
+
           echo "======================================"
-          echo "PUBLIC MCP ENDPOINT:"
-          echo "${URL}/mcp"
+          echo "       MCP SERVER IS READY"
+          echo "======================================"
+          echo "MCP URL: $MCP_URL"
+          echo "Transport: HTTP Streamable"
+          echo "Local port: 8000"
           echo "======================================"
 
-          echo "MCP server log:"
-          tail -30 /tmp/mcp.log
+          echo "## Linux MCP Server" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "**MCP endpoint:** $MCP_URL" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Transport: HTTP Streamable" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Keep Runner Alive
+          echo "Checking public tunnel..."
+
+          for i in $(seq 1 15); do
+            STATUS=$(curl -sS -o /dev/null \
+              -w "%{http_code}" \
+              --max-time 15 \
+              "$MCP_URL" || true)
+
+            if [ "$STATUS" != "000" ] && [ "$STATUS" != "502" ] && [ "$STATUS" != "503" ]; then
+              echo "Public endpoint responds with HTTP $STATUS"
+              break
+            fi
+
+            sleep 3
+          done
+
+          echo "MCP endpoint published."
+
+      - name: Print final MCP connection details
         shell: bash
         run: |
-          echo "Linux MCP is running."
-          echo "Cloudflare tunnel is active."
+          echo ""
+          echo "======================================"
+          echo "FINAL MCP CONNECTION"
+          echo "$MCP_PUBLIC_URL"
+          echo "======================================"
+          echo ""
+          echo "Ignore the separate ttyd terminal URL."
 
+      # This action is intentionally LAST.
+      # Its terminal tunnel is not the MCP tunnel.
+      - name: Start Debug Terminal
+        uses: forgotenmywin/action-debug@main
+
+      - name: Keep runner alive
+        shell: bash
+        run: |
+          echo "MCP tunnel remains active."
           while true; do
             sleep 60
-            echo "Heartbeat: $(date -u)"
           done

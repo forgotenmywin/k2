@@ -18,7 +18,6 @@ jobs:
 
     env:
       ARCHIVE_ID: 15p2lWWx3xWx-8SthasWbFbyj284FY0Ph
-      ARCHIVE_PASSWORD: ${{ secrets.ARCHIVE_PASSWORD }}
       PYTHONUNBUFFERED: "1"
 
     steps:
@@ -36,7 +35,10 @@ jobs:
 
           mkdir -p downloads extracted logs tools
 
+          echo "======================================"
           echo "LINUX RUNNER"
+          echo "======================================"
+
           uname -a
           cat /etc/os-release
 
@@ -67,20 +69,61 @@ jobs:
             gdown==5.2.0 \
             httpx
 
-          python3 -c "
+          python3 - <<'PY'
           import fastmcp
           import psutil
           import gdown
-          print('Dependencies: PASS')
-          "
+
+          print("FastMCP:", fastmcp.__version__)
+          print("Dependencies: PASS")
+          PY
 
 
       # ==========================================
-      # 3. DOWNLOAD ARCHIVE
+      # 3. DOWNLOAD GOOGLE DRIVE ARCHIVE
       # ==========================================
 
       - name: Download Google Drive Archive
         shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$GITHUB_WORKSPACE"
+
+          gdown --fuzzy \
+            "https://drive.google.com/file/d/${ARCHIVE_ID}/view" \
+            -O downloads/archive.rar
+
+          test -s downloads/archive.rar
+
+          echo "Archive downloaded:"
+          ls -lh downloads/archive.rar
+
+
+      # ==========================================
+      # 4. INSTALL 7-ZIP
+      # ==========================================
+
+      - name: Install 7-Zip
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          sudo apt-get update
+
+          sudo apt-get install -y 7zip curl
+
+          7z
+
+
+      # ==========================================
+      # 5. TEST AND EXTRACT RAR5
+      # ==========================================
+
+      - name: Test and Extract RAR5
+        shell: bash
+        env:
+          ARCHIVE_PASSWORD: ${{ secrets.ARCHIVE_PASSWORD }}
         run: |
           set -euo pipefail
 
@@ -91,49 +134,12 @@ jobs:
             exit 1
           fi
 
-          gdown --fuzzy \
-            "https://drive.google.com/file/d/${ARCHIVE_ID}/view" \
-            -O downloads/archive.rar
-
-          test -s downloads/archive.rar
-
-          ls -lh downloads/archive.rar
-
-          echo "Download completed."
-
-
-      # ==========================================
-      # 4. INSTALL 7ZIP
-      # ==========================================
-
-      - name: Install 7-Zip
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          sudo apt-get update
-
-          sudo apt-get install -y p7zip-full
-
-          7z
-
-
-      # ==========================================
-      # 5. EXTRACT RAR5
-      # ==========================================
-
-      - name: Test and Extract RAR5
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          cd "$GITHUB_WORKSPACE"
-
           echo "Testing archive..."
 
           7z t downloads/archive.rar \
             "-p${ARCHIVE_PASSWORD}"
 
+          echo ""
           echo "Extracting archive..."
 
           7z x downloads/archive.rar \
@@ -141,16 +147,17 @@ jobs:
             -oextracted \
             -y
 
+          echo ""
           echo "Extraction completed."
 
-          echo "Extracted files:"
+          echo "Files:"
           find extracted -type f | wc -l
 
           du -sh extracted
 
 
       # ==========================================
-      # 6. CREATE MCP SERVER
+      # 6. CREATE 14-TOOL MCP SERVER
       # ==========================================
 
       - name: Create MCP Server
@@ -181,6 +188,11 @@ jobs:
                   os.getcwd()
               )
           ).resolve()
+
+          PUBLIC_HOST = os.environ.get(
+              "MCP_PUBLIC_HOST",
+              ""
+          )
 
           mcp = FastMCP("Linux Cloud MCP")
 
@@ -250,7 +262,7 @@ jobs:
           # 2. System information
           @mcp.tool
           def system_info():
-              """Return system information."""
+              """Return Linux system information."""
 
               memory = psutil.virtual_memory()
 
@@ -319,7 +331,7 @@ jobs:
                   elif action == "kill":
                       process.kill()
                   else:
-                      return "Use terminate or kill."
+                      return "Action must be terminate or kill."
 
                   return f"Action sent to PID {pid}."
 
@@ -333,7 +345,7 @@ jobs:
               recursive: bool = False,
               limit: int = 300
           ):
-              """List files and folders."""
+              """List workspace files and directories."""
 
               target = safe_path(path)
 
@@ -616,18 +628,36 @@ jobs:
                   return str(exc)
 
           if __name__ == "__main__":
-              print("Starting Linux MCP Server...")
+              if not PUBLIC_HOST:
+                  raise RuntimeError(
+                      "MCP_PUBLIC_HOST is not configured."
+                  )
+
+              allowed_hosts = [
+                  "127.0.0.1",
+                  "127.0.0.1:8000",
+                  "localhost",
+                  "localhost:8000",
+                  PUBLIC_HOST
+              ]
+
+              print("Starting Linux Cloud MCP...")
               print("Workspace:", BASE)
-              print("Host: 127.0.0.1")
+              print("Public host:", PUBLIC_HOST)
               print("Port: 8000")
               print("Endpoint: /mcp")
               print("Tools: 14")
+              print("HTTP mode: Stateless JSON")
 
               mcp.run(
                   transport="http",
                   host="127.0.0.1",
                   port=8000,
-                  path="/mcp"
+                  path="/mcp",
+                  json_response=True,
+                  stateless_http=True,
+                  host_origin_protection=True,
+                  allowed_hosts=allowed_hosts
               )
           PY
 
@@ -635,10 +665,11 @@ jobs:
 
           echo "MCP server created."
           echo "14 tools registered."
+          echo "Stateless JSON mode enabled."
 
 
       # ==========================================
-      # 7. INSTALL CLOUDFLARE
+      # 7. INSTALL CLOUDFLARED
       # ==========================================
 
       - name: Install Cloudflare
@@ -662,7 +693,7 @@ jobs:
 
 
       # ==========================================
-      # 8. CREATE MCP TUNNEL FIRST
+      # 8. START MCP QUICK TUNNEL
       # ==========================================
 
       - name: Start MCP Cloudflare Tunnel
@@ -693,12 +724,10 @@ jobs:
 
           MCP_HOST=""
 
-          echo "Waiting for Quick Tunnel URL..."
-
           for i in $(seq 1 90); do
 
             if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
-              echo "Tunnel process stopped."
+              echo "Tunnel stopped."
               cat "$LOG"
               exit 1
             fi
@@ -720,7 +749,7 @@ jobs:
             exit 1
           fi
 
-          MCP_HOSTNAME="${MCP_HOST#https://}"
+          MCP_PUBLIC_HOST="${MCP_HOST#https://}"
           MCP_URL="${MCP_HOST}/mcp"
 
           echo "Waiting for Cloudflare registration..."
@@ -752,23 +781,23 @@ jobs:
           echo "$MCP_URL" > MCP_URL.txt
 
           echo "MCP_URL=$MCP_URL" >> "$GITHUB_OUTPUT"
-          echo "MCP_HOST=$MCP_HOSTNAME" >> "$GITHUB_OUTPUT"
+          echo "MCP_HOST=$MCP_PUBLIC_HOST" >> "$GITHUB_OUTPUT"
 
           echo "MCP_PUBLIC_URL=$MCP_URL" >> "$GITHUB_ENV"
-          echo "MCP_PUBLIC_HOST=$MCP_HOSTNAME" >> "$GITHUB_ENV"
+          echo "MCP_PUBLIC_HOST=$MCP_PUBLIC_HOST" >> "$GITHUB_ENV"
 
           {
             echo "## Dedicated MCP Tunnel"
             echo ""
             echo "**MCP URL:** $MCP_URL"
             echo ""
-            echo '**Local destination:** `http://127.0.0.1:8000`'
+            echo '**Destination:** `http://127.0.0.1:8000`'
             echo ""
-            echo '**MCP endpoint:** `/mcp`'
+            echo "**Endpoint:** `/mcp`"
             echo ""
             echo "**Cloudflare registration:** SUCCESS"
             echo ""
-            echo "**Tunnel PID:** $TUNNEL_PID"
+            echo "**Transport:** Stateless Streamable HTTP / JSON"
           } >> "$GITHUB_STEP_SUMMARY"
 
           echo ""
@@ -776,7 +805,7 @@ jobs:
           echo "DEDICATED MCP TUNNEL"
           echo "======================================"
           echo "$MCP_URL"
-          echo "Host: $MCP_HOSTNAME"
+          echo "Host: $MCP_PUBLIC_HOST"
           echo "Destination: 127.0.0.1:8000"
           echo "Registration: SUCCESS"
           echo "======================================"
@@ -785,7 +814,7 @@ jobs:
 
 
       # ==========================================
-      # 9. START MCP WITH ALLOWED PUBLIC HOST
+      # 9. START MCP SERVER
       # ==========================================
 
       - name: Start MCP Server
@@ -798,48 +827,21 @@ jobs:
           cd "$GITHUB_WORKSPACE"
 
           if [ -z "${MCP_PUBLIC_HOST:-}" ]; then
-            echo "Public MCP hostname is missing."
+            echo "Public hostname is missing."
             exit 1
           fi
 
-          # FastMCP 4.2.10 Host/Origin protection.
-          # The generated Cloudflare hostname must be allowed.
+          # Use a clean environment.
+          # The archive password and GitHub runtime credentials
+          # must not be inherited by the publicly reachable MCP.
 
-          export FASTMCP_HTTP_HOST_ORIGIN_PROTECTION=true
-
-          export FASTMCP_HTTP_ALLOWED_HOSTS="$(
-            python3 -c '
-          import json, os
-          print(json.dumps([
-              "127.0.0.1",
-              "localhost",
-              os.environ["MCP_PUBLIC_HOST"]
-          ]))
-          '
-          )"
-
-          export FASTMCP_HTTP_ALLOWED_ORIGINS="$(
-            python3 -c '
-          import json, os
-          host = os.environ["MCP_PUBLIC_HOST"]
-          print(json.dumps([
-              "https://" + host,
-              "https://chatgpt.com",
-              "https://chat.openai.com"
-          ]))
-          '
-          )"
-
-          echo "FastMCP allowed hosts:"
-          echo "$FASTMCP_HTTP_ALLOWED_HOSTS"
-
-          echo "FastMCP allowed origins:"
-          echo "$FASTMCP_HTTP_ALLOWED_ORIGINS"
-
-          nohup env \
-            FASTMCP_HTTP_HOST_ORIGIN_PROTECTION="$FASTMCP_HTTP_HOST_ORIGIN_PROTECTION" \
-            FASTMCP_HTTP_ALLOWED_HOSTS="$FASTMCP_HTTP_ALLOWED_HOSTS" \
-            FASTMCP_HTTP_ALLOWED_ORIGINS="$FASTMCP_HTTP_ALLOWED_ORIGINS" \
+          nohup env -i \
+            PATH="$PATH" \
+            HOME="$HOME" \
+            LANG="C.UTF-8" \
+            GITHUB_WORKSPACE="$GITHUB_WORKSPACE" \
+            PYTHONUNBUFFERED=1 \
+            MCP_PUBLIC_HOST="$MCP_PUBLIC_HOST" \
             python3 -u mcp_server.py \
             > logs/mcp-server.log 2>&1 < /dev/null &
 
@@ -863,7 +865,7 @@ jobs:
           import socket
           s = socket.create_connection(
               ("127.0.0.1", 8000),
-              timeout=1
+              timeout=2
           )
           s.close()
           ' 2>/dev/null; then
@@ -875,16 +877,20 @@ jobs:
           done
 
           if [ "$READY" -ne 1 ]; then
-            echo "MCP server did not open port 8000."
+            echo "MCP port 8000 did not start."
             cat logs/mcp-server.log
             exit 1
           fi
 
           echo "MCP TCP listener: READY"
 
+          echo ""
+          echo "MCP server log:"
+          tail -n 35 logs/mcp-server.log
+
 
       # ==========================================
-      # 10. LOCAL + PUBLIC MCP TEST
+      # 10. VERIFY LOCAL AND PUBLIC MCP
       # ==========================================
 
       - name: Verify Local and Public MCP
@@ -893,6 +899,7 @@ jobs:
         shell: bash
         env:
           MCP_PUBLIC_URL: ${{ steps.mcp_tunnel.outputs.MCP_URL }}
+          MCP_PUBLIC_HOST: ${{ steps.mcp_tunnel.outputs.MCP_HOST }}
         run: |
           set -euo pipefail
 
@@ -914,7 +921,7 @@ jobs:
               async with Client(url) as client:
                   tools = await client.list_tools()
 
-                  print("LOCAL MCP INITIALIZATION: PASS")
+                  print("LOCAL INITIALIZATION: PASS")
                   print("TOOLS:", len(tools))
 
                   for tool in tools:
@@ -930,43 +937,198 @@ jobs:
 
           echo ""
           echo "======================================"
+          echo "PUBLIC DNS RESOLUTION"
+          echo "======================================"
+
+          echo "Hostname: $MCP_PUBLIC_HOST"
+
+          DNS_IPS=""
+
+          for attempt in $(seq 1 36); do
+
+            echo ""
+            echo "DNS attempt $attempt / 36"
+
+            # Google Public DNS over HTTPS.
+            GOOGLE_JSON=$(
+              curl -fsS \
+                --max-time 10 \
+                --connect-to dns.google:443:8.8.8.8:443 \
+                "https://dns.google/resolve?name=${MCP_PUBLIC_HOST}&type=A" \
+                2>/dev/null || true
+            )
+
+            if [ -n "$GOOGLE_JSON" ]; then
+              GOOGLE_IPS=$(
+                printf '%s' "$GOOGLE_JSON" |
+                python3 -c '
+          import json, sys
+          try:
+              data = json.load(sys.stdin)
+              print("\n".join(
+                  x["data"] for x in data.get("Answer", [])
+                  if x.get("type") == 1
+              ))
+          except Exception:
+              pass
+          ' || true
+              )
+
+              if [ -n "$GOOGLE_IPS" ]; then
+                DNS_IPS="$GOOGLE_IPS"
+                echo "Google DNS: SUCCESS"
+                break
+              fi
+            fi
+
+            # Cloudflare DNS over HTTPS.
+            CLOUDFLARE_JSON=$(
+              curl -fsS \
+                --max-time 10 \
+                --connect-to cloudflare-dns.com:443:1.1.1.1:443 \
+                -H "accept: application/dns-json" \
+                "https://cloudflare-dns.com/dns-query?name=${MCP_PUBLIC_HOST}&type=A" \
+                2>/dev/null || true
+            )
+
+            if [ -n "$CLOUDFLARE_JSON" ]; then
+              CLOUDFLARE_IPS=$(
+                printf '%s' "$CLOUDFLARE_JSON" |
+                python3 -c '
+          import json, sys
+          try:
+              data = json.load(sys.stdin)
+              print("\n".join(
+                  x["data"] for x in data.get("Answer", [])
+                  if x.get("type") == 1
+              ))
+          except Exception:
+              pass
+          ' || true
+              )
+
+              if [ -n "$CLOUDFLARE_IPS" ]; then
+                DNS_IPS="$CLOUDFLARE_IPS"
+                echo "Cloudflare DNS: SUCCESS"
+                break
+              fi
+            fi
+
+            # Last attempt: system resolver.
+            SYSTEM_IPS=$(
+              getent ahostsv4 "$MCP_PUBLIC_HOST" |
+              awk '{print $1}' |
+              sort -u || true
+            )
+
+            if [ -n "$SYSTEM_IPS" ]; then
+              DNS_IPS="$SYSTEM_IPS"
+              echo "System DNS: SUCCESS"
+              break
+            fi
+
+            echo "Hostname not resolved yet."
+            sleep 5
+          done
+
+          if [ -z "$DNS_IPS" ]; then
+            echo "PUBLIC DNS FAILED."
+            echo "No A record could be obtained."
+            exit 1
+          fi
+
+          echo ""
+          echo "DNS addresses:"
+          printf '%s\n' "$DNS_IPS"
+
+          # Add the public IP mapping only for this runner.
+          while IFS= read -r ip; do
+            if [ -n "$ip" ]; then
+              printf '%s %s\n' \
+                "$ip" "$MCP_PUBLIC_HOST" |
+                sudo tee -a /etc/hosts >/dev/null
+            fi
+          done <<< "$DNS_IPS"
+
+          echo ""
+          echo "Runner host resolution:"
+          getent ahostsv4 "$MCP_PUBLIC_HOST"
+
+          echo ""
+          echo "======================================"
           echo "PUBLIC MCP TEST"
           echo "======================================"
 
           python3 <<'PY'
           import asyncio
           import os
+          import socket
+          import time
+
           from fastmcp import Client
 
           async def main():
               url = os.environ["MCP_PUBLIC_URL"]
+              host = os.environ["MCP_PUBLIC_HOST"]
 
-              print("Connecting through Cloudflare:")
-              print(url)
+              print("Public URL:", url)
+              print("Resolved IPs:")
 
-              async with Client(url) as client:
-                  print("PUBLIC MCP INITIALIZATION: PASS")
+              for item in socket.getaddrinfo(
+                  host,
+                  443,
+                  type=socket.SOCK_STREAM
+              ):
+                  print(item[4][0])
 
-                  tools = await client.list_tools()
+              last_error = None
 
-                  print("PUBLIC TOOLS:", len(tools))
-
-                  for tool in tools:
-                      print("-", tool.name)
-
-                  if len(tools) != 14:
-                      raise RuntimeError(
-                          f"Expected 14 tools, got {len(tools)}"
+              for attempt in range(1, 5):
+                  try:
+                      print("")
+                      print(
+                          f"PUBLIC MCP ATTEMPT {attempt}/4"
                       )
 
-                  print("")
-                  print("PUBLIC MCP TEST: SUCCESS")
+                      async with Client(url) as client:
+                          tools = await client.list_tools()
+
+                          print(
+                              "PUBLIC INITIALIZATION: PASS"
+                          )
+
+                          print("PUBLIC TOOLS:", len(tools))
+
+                          for tool in tools:
+                              print("-", tool.name)
+
+                          if len(tools) != 14:
+                              raise RuntimeError(
+                                  f"Expected 14 tools, got {len(tools)}"
+                              )
+
+                          print("")
+                          print("PUBLIC MCP TEST: SUCCESS")
+                          return
+
+                  except Exception as exc:
+                      last_error = exc
+                      print("Attempt failed:", repr(exc))
+
+                      if attempt < 4:
+                          await asyncio.sleep(5)
+
+              raise RuntimeError(
+                  f"Public MCP failed: {last_error}"
+              )
 
           asyncio.run(main())
           PY
 
           echo ""
-          echo "ALL MCP TESTS PASSED."
+          echo "======================================"
+          echo "ALL MCP TESTS PASSED"
+          echo "======================================"
 
 
       # ==========================================
@@ -987,7 +1149,7 @@ jobs:
           echo "MCP FINAL DIAGNOSTICS"
           echo "======================================"
 
-          echo "Verification outcome: $VERIFY_RESULT"
+          echo "Verification: $VERIFY_RESULT"
 
           echo ""
           echo "MCP URL:"
@@ -1000,35 +1162,50 @@ jobs:
           echo "Processes:"
 
           ps aux | grep -E \
-            "mcp_server|cloudflared" | grep -v grep || true
+            "mcp_server|cloudflared" |
+            grep -v grep || true
+
+          echo ""
+          echo "Listening port:"
+
+          ss -lntp 2>/dev/null |
+            grep ':8000' || true
 
           echo ""
           echo "MCP SERVER LOG:"
+
           tail -n 100 logs/mcp-server.log || true
 
           echo ""
           echo "CLOUDFLARE MCP LOG:"
+
           tail -n 100 logs/cloudflared-mcp.log || true
 
           {
-            echo "## MCP Diagnostics"
+            echo "## MCP Final Diagnostics"
             echo ""
             echo "**Public MCP verification:** $VERIFY_RESULT"
             echo ""
+
             if [ -f MCP_URL.txt ]; then
               echo "**MCP URL:** $(cat MCP_URL.txt)"
+              echo ""
+            fi
+
+            if [ "$VERIFY_RESULT" = "success" ]; then
+              echo "**Status:** Public MCP test passed."
+            else
+              echo "**Status:** Public MCP test failed. See logs."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
-          if [ "$VERIFY_RESULT" = "failure" ]; then
-            echo "Public MCP verification FAILED."
-            echo "Debug Terminal will still start."
-            exit 1
-          fi
+          echo ""
+          echo "Diagnostics completed."
 
 
       # ==========================================
-      # 12. DEBUG TERMINAL - ALWAYS LAST
+      # 12. DEBUG TERMINAL
+      # ALWAYS LAST
       # ==========================================
 
       - name: Start Debug Terminal

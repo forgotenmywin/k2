@@ -7,7 +7,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: linux-mcp-debug-${{ github.ref }}
+  group: linux-mcp-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -16,115 +16,69 @@ jobs:
     timeout-minutes: 360
 
     env:
-      ARCHIVE_PASSWORD: "soft98.ir"
-      DRIVE_FILE_ID: "15p2lWWx3xWx-8SthasWbFbyj284FY0Ph"
+      ARCHIVE_PASSWORD: soft98.ir
+      DRIVE_FILE_ID: 15p2lWWx3xWx-8SthasWbFbyj284FY0Ph
       PYTHONUNBUFFERED: "1"
 
     steps:
-      # --------------------------------------------------
-      # 1. PREPARE WORKSPACE
-      # --------------------------------------------------
       - name: Prepare workspace
         shell: bash
         run: |
           set -euo pipefail
-
           mkdir -p "$GITHUB_WORKSPACE/downloads"
           mkdir -p "$GITHUB_WORKSPACE/extracted"
           mkdir -p "$GITHUB_WORKSPACE/logs"
-
           echo "Workspace: $GITHUB_WORKSPACE"
           df -h "$GITHUB_WORKSPACE"
 
-      # --------------------------------------------------
-      # 2. INSTALL PYTHON
-      # --------------------------------------------------
       - name: Install Python dependencies
         shell: bash
         run: |
           set -euo pipefail
-
           python -m pip install --upgrade pip
-
           python -m pip install \
             fastmcp==4.2.10 \
             psutil==7.2.2 \
             gdown \
             requests
-
           python -c "import fastmcp, psutil, gdown, requests; print('Python dependencies OK')"
 
-      # --------------------------------------------------
-      # 3. INSTALL 7ZIP
-      # --------------------------------------------------
       - name: Install 7-Zip
         shell: bash
         run: |
           set -euo pipefail
-
           if ! command -v 7z >/dev/null 2>&1; then
             sudo apt-get update -o Acquire::Retries=5
-            sudo apt-get install -y 7zip || \
-              sudo apt-get install -y p7zip-full
+            sudo apt-get install -y 7zip || sudo apt-get install -y p7zip-full
           fi
-
           command -v 7z
           7z
 
-      # --------------------------------------------------
-      # 4. DOWNLOAD GOOGLE DRIVE RAR5
-      # --------------------------------------------------
       - name: Download RAR5 from Google Drive
         shell: bash
         run: |
           set -euo pipefail
-
           python - <<'PY'
           import os
           import sys
           import time
-          import requests
+          from pathlib import Path
           import gdown
 
-          from pathlib import Path
-
           file_id = os.environ["DRIVE_FILE_ID"]
-          workspace = Path(os.environ["GITHUB_WORKSPACE"])
-          archive = workspace / "downloads" / "archive.rar"
-
-          MINIMUM_SIZE = 100 * 1024 * 1024
+          archive = Path(os.environ["GITHUB_WORKSPACE"]) / "downloads" / "archive.rar"
+          minimum_size = 100 * 1024 * 1024
 
           def valid_rar(path):
-              if not path.exists():
+              if not path.exists() or path.stat().st_size < minimum_size:
                   return False
-
-              size = path.stat().st_size
-
-              if size < MINIMUM_SIZE:
-                  return False
-
-              with path.open("rb") as f:
-                  signature = f.read(8)
-
+              with path.open("rb") as stream:
+                  signature = stream.read(8)
               return signature.startswith(b"Rar!\x1a\x07")
 
-          def show_error_file(path):
-              if not path.exists():
-                  return
-
-              print("Invalid download information:")
-              print("Size:", path.stat().st_size)
-
-              with path.open("rb") as f:
-                  content = f.read(1500)
-
-              print(content.decode("utf-8", errors="replace"))
-
-          # Method 1: gdown using the file ID.
-          for attempt in range(1, 5):
-              print(f"\nGoogle Drive gdown attempt {attempt}/4")
+          for attempt in range(1, 6):
+              print(f"Google Drive download attempt {attempt}/5")
               archive.unlink(missing_ok=True)
-
               try:
                   gdown.download(
                       id=file_id,
@@ -133,127 +87,55 @@ jobs:
                       resume=False
                   )
               except Exception as exc:
-                  print("gdown error:", repr(exc))
+                  print(f"Download error: {exc}")
 
               if valid_rar(archive):
-                  print("Valid RAR archive downloaded with gdown.")
+                  print(f"RAR5 verified: {archive.stat().st_size:,} bytes")
                   break
 
-              show_error_file(archive)
+              if archive.exists():
+                  print(f"Invalid download size: {archive.stat().st_size:,} bytes")
+                  with archive.open("rb") as stream:
+                      print(stream.read(1000).decode("utf-8", errors="replace"))
               archive.unlink(missing_ok=True)
-              time.sleep(attempt * 5)
-
-          # Method 2: Google Drive direct download endpoint.
-          if not valid_rar(archive):
-              for attempt in range(1, 4):
-                  print(f"\nGoogle Drive direct download attempt {attempt}/3")
-                  archive.unlink(missing_ok=True)
-
-                  try:
-                      url = (
-                          "https://drive.usercontent.google.com/download"
-                          f"?id={file_id}&export=download&confirm=t"
-                      )
-
-                      session = requests.Session()
-                      headers = {
-                          "User-Agent": (
-                              "Mozilla/5.0 (X11; Linux x86_64) "
-                              "AppleWebKit/537.36 Chrome/120 Safari/537.36"
-                          )
-                      }
-
-                      with session.get(
-                          url,
-                          headers=headers,
-                          stream=True,
-                          allow_redirects=True,
-                          timeout=(30, 180)
-                      ) as response:
-
-                          print("HTTP status:", response.status_code)
-                          print("Content type:", response.headers.get("content-type"))
-
-                          response.raise_for_status()
-
-                          with archive.open("wb") as output:
-                              for chunk in response.iter_content(
-                                  chunk_size=8 * 1024 * 1024
-                              ):
-                                  if chunk:
-                                      output.write(chunk)
-
-                      if valid_rar(archive):
-                          print("Valid RAR archive downloaded directly.")
-                          break
-
-                      show_error_file(archive)
-
-                  except Exception as exc:
-                      print("Direct download error:", repr(exc))
-
-                  archive.unlink(missing_ok=True)
-                  time.sleep(attempt * 8)
-
-          if not valid_rar(archive):
-              print("\nFATAL: Google Drive did not return the RAR archive.")
-              print("The downloaded file was not a valid RAR5 archive.")
+              if attempt < 5:
+                  time.sleep(attempt * 5)
+          else:
+              print("FATAL: Google Drive did not return a valid RAR5 archive.")
               print("Check that the Drive file is shared with anyone who has the link.")
               sys.exit(1)
-
-          print("\n======================================")
-          print("RAR ARCHIVE VERIFIED")
-          print("======================================")
-          print("File:", archive)
-          print("Size:", f"{archive.stat().st_size:,}", "bytes")
-          print("RAR signature: VALID")
           PY
 
-      # --------------------------------------------------
-      # 5. TEST AND EXTRACT
-      # --------------------------------------------------
       - name: Test and extract RAR5
         shell: bash
         run: |
           set -euo pipefail
-
           ARCHIVE="$GITHUB_WORKSPACE/downloads/archive.rar"
           DEST="$GITHUB_WORKSPACE/extracted"
-
           test -s "$ARCHIVE"
 
           echo "===== VERIFY RAR ARCHIVE ====="
           7z t "$ARCHIVE" "-p$ARCHIVE_PASSWORD"
 
           echo "===== EXTRACT ARCHIVE ====="
-          7z x "$ARCHIVE" \
-            -y \
-            "-p$ARCHIVE_PASSWORD" \
-            "-o$DEST"
+          7z x "$ARCHIVE" -y "-p$ARCHIVE_PASSWORD" "-o$DEST"
 
-          echo "===== FIND ISO FILES ====="
-          find "$DEST" -type f -iname "*.iso" -print
-
+          echo "===== ISO FILES ====="
+          find "$DEST" -type f -iname '*.iso' -print
           echo "===== EXTRACTION SIZE ====="
           du -sh "$DEST"
 
-      # --------------------------------------------------
-      # 6. CREATE MCP SERVER
-      # --------------------------------------------------
       - name: Create MCP server with 14 tools
         shell: bash
         run: |
           set -euo pipefail
-
           cat > "$GITHUB_WORKSPACE/mcp_server.py" <<'PY'
           import os
           import sys
-          import json
           import fnmatch
           import socket
           import platform
           import subprocess
-
           from pathlib import Path
           from datetime import datetime, timezone
 
@@ -261,7 +143,6 @@ jobs:
           from fastmcp import FastMCP
 
           mcp = FastMCP("Linux Runner MCP")
-
           WORKSPACE = Path(os.environ["GITHUB_WORKSPACE"])
           DOWNLOADS = WORKSPACE / "downloads"
 
@@ -274,48 +155,32 @@ jobs:
                       cwd=str(cwd) if cwd else None,
                       capture_output=True,
                       text=True,
-                      timeout=timeout
+                      timeout=min(max(int(timeout), 1), 300)
                   )
-
                   return {
                       "returncode": result.returncode,
                       "stdout": result.stdout[-30000:],
                       "stderr": result.stderr[-10000:]
                   }
-
               except subprocess.TimeoutExpired:
                   return {"error": f"Timeout after {timeout} seconds"}
-
               except Exception as exc:
                   return {"error": str(exc)}
 
           # 1. TERMINAL
           @mcp.tool
-          def terminal(
-              command: str,
-              cwd: str = "",
-              timeout: int = 120
-          ) -> dict:
+          def terminal(command: str, cwd: str = "", timeout: int = 120) -> dict:
               """Execute a Bash command on the Linux runner."""
-
               directory = Path(cwd).expanduser() if cwd else WORKSPACE
-
               if not directory.exists() or not directory.is_dir():
                   return {"error": f"Invalid directory: {directory}"}
-
-              return execute_command(
-                  command,
-                  min(max(timeout, 1), 300),
-                  directory
-              )
+              return execute_command(command, timeout, directory)
 
           # 2. SYSTEM INFO
           @mcp.tool
           def system_info() -> dict:
               """Get Linux, CPU, RAM and Python information."""
-
               memory = psutil.virtual_memory()
-
               return {
                   "hostname": socket.gethostname(),
                   "platform": platform.platform(),
@@ -335,97 +200,56 @@ jobs:
           @mcp.tool
           def list_processes(limit: int = 100) -> list:
               """List running Linux processes."""
-
               processes = []
-
               for proc in psutil.process_iter([
-                  "pid",
-                  "name",
-                  "username",
-                  "status",
-                  "cpu_percent",
-                  "memory_percent"
+                  "pid", "name", "username", "status", "cpu_percent", "memory_percent"
               ]):
                   try:
                       processes.append(proc.info)
                   except (psutil.NoSuchProcess, psutil.AccessDenied):
                       pass
-
-              return processes[:min(max(limit, 1), 500)]
+              return processes[:min(max(int(limit), 1), 500)]
 
           # 4. PROCESS CONTROL
           @mcp.tool
           def process_control(pid: int, action: str = "terminate") -> dict:
               """Terminate or kill a process using its PID."""
-
               try:
-                  proc = psutil.Process(pid)
-
+                  proc = psutil.Process(int(pid))
                   if action == "terminate":
                       proc.terminate()
                   elif action == "kill":
                       proc.kill()
                   else:
-                      return {
-                          "success": False,
-                          "error": "Action must be terminate or kill"
-                      }
-
-                  return {
-                      "success": True,
-                      "pid": pid,
-                      "action": action
-                  }
-
+                      return {"success": False, "error": "Action must be terminate or kill"}
+                  return {"success": True, "pid": int(pid), "action": action}
               except Exception as exc:
                   return {"success": False, "error": str(exc)}
 
           # 5. LIST FILES
           @mcp.tool
-          def list_files(
-              path: str = ".",
-              recursive: bool = False,
-              limit: int = 300
-          ) -> list:
+          def list_files(path: str = ".", recursive: bool = False, limit: int = 300) -> list:
               """List files and folders."""
-
               target = Path(path).expanduser()
-
               if not target.exists():
                   return [{"error": f"Path not found: {target}"}]
-
               try:
-                  iterator = (
-                      target.rglob("*")
-                      if recursive
-                      else target.iterdir()
-                  )
-
+                  iterator = target.rglob("*") if recursive else target.iterdir()
                   result = []
-
                   for item in iterator:
                       try:
                           stat = item.stat()
-
                           result.append({
                               "name": item.name,
                               "path": str(item),
-                              "type": (
-                                  "directory"
-                                  if item.is_dir()
-                                  else "file"
-                              ),
+                              "type": "directory" if item.is_dir() else "file",
                               "size": stat.st_size
                           })
-
-                          if len(result) >= min(max(limit, 1), 1000):
+                          if len(result) >= min(max(int(limit), 1), 1000):
                               break
-
                       except OSError:
                           continue
-
                   return result
-
               except Exception as exc:
                   return [{"error": str(exc)}]
 
@@ -433,24 +257,16 @@ jobs:
           @mcp.tool
           def read_file(path: str, max_chars: int = 50000) -> dict:
               """Read a text file."""
-
               try:
                   target = Path(path).expanduser()
-                  max_chars = min(max(max_chars, 1), 200000)
-
-                  with target.open(
-                      "r",
-                      encoding="utf-8",
-                      errors="replace"
-                  ) as f:
-                      content = f.read(max_chars + 1)
-
+                  maximum = min(max(int(max_chars), 1), 200000)
+                  with target.open("r", encoding="utf-8", errors="replace") as stream:
+                      content = stream.read(maximum + 1)
                   return {
                       "path": str(target),
-                      "content": content[:max_chars],
-                      "truncated": len(content) > max_chars
+                      "content": content[:maximum],
+                      "truncated": len(content) > maximum
                   }
-
               except Exception as exc:
                   return {"error": str(exc)}
 
@@ -458,67 +274,35 @@ jobs:
           @mcp.tool
           def write_file(path: str, content: str) -> dict:
               """Create or overwrite a text file."""
-
               try:
                   target = Path(path).expanduser()
                   target.parent.mkdir(parents=True, exist_ok=True)
                   target.write_text(content, encoding="utf-8")
-
-                  return {
-                      "success": True,
-                      "path": str(target),
-                      "bytes": target.stat().st_size
-                  }
-
+                  return {"success": True, "path": str(target), "bytes": target.stat().st_size}
               except Exception as exc:
-                  return {
-                      "success": False,
-                      "error": str(exc)
-                  }
+                  return {"success": False, "error": str(exc)}
 
           # 8. FIND FILES
           @mcp.tool
-          def find_files(
-              root: str,
-              pattern: str = "*",
-              limit: int = 500
-          ) -> list:
+          def find_files(root: str, pattern: str = "*", limit: int = 500) -> list:
               """Find files recursively by filename pattern."""
-
               base = Path(root).expanduser()
-
               if not base.exists():
                   return [{"error": f"Directory not found: {base}"}]
-
               matches = []
-              limit = min(max(limit, 1), 2000)
-
+              maximum = min(max(int(limit), 1), 2000)
               try:
                   for current, dirs, files in os.walk(base):
-
                       dirs[:] = [
-                          d for d in dirs
-                          if d not in {
-                              ".git",
-                              "__pycache__",
-                              "node_modules"
-                          }
+                          name for name in dirs
+                          if name not in {".git", "__pycache__", "node_modules"}
                       ]
-
                       for name in dirs + files:
-                          if fnmatch.fnmatch(
-                              name.lower(),
-                              pattern.lower()
-                          ):
-                              matches.append(
-                                  str(Path(current) / name)
-                              )
-
-                              if len(matches) >= limit:
+                          if fnmatch.fnmatch(name.lower(), pattern.lower()):
+                              matches.append(str(Path(current) / name))
+                              if len(matches) >= maximum:
                                   return matches
-
                   return matches
-
               except Exception as exc:
                   return [{"error": str(exc)}]
 
@@ -526,19 +310,12 @@ jobs:
           @mcp.tool
           def network_info() -> dict:
               """Get network interfaces, IP addresses and DNS configuration."""
-
               interfaces = {}
-
               for name, addresses in psutil.net_if_addrs().items():
                   interfaces[name] = [
-                      {
-                          "address": item.address,
-                          "netmask": item.netmask,
-                          "family": str(item.family)
-                      }
+                      {"address": item.address, "netmask": item.netmask, "family": str(item.family)}
                       for item in addresses
                   ]
-
               return {
                   "hostname": socket.gethostname(),
                   "interfaces": interfaces,
@@ -550,39 +327,23 @@ jobs:
           @mcp.tool
           def gpu_info() -> dict:
               """Get NVIDIA GPU and device information."""
-
               devices = []
-
-              for device in [
-                  "/dev/nvidia0",
-                  "/dev/nvidiactl",
-                  "/dev/dri",
-                  "/dev/kfd"
-              ]:
+              for device in ["/dev/nvidia0", "/dev/nvidiactl", "/dev/dri", "/dev/kfd"]:
                   path = Path(device)
-
                   if path.exists():
-                      devices.append({
-                          "path": device,
-                          "is_directory": path.is_dir()
-                      })
-
+                      devices.append({"path": device, "is_directory": path.is_dir()})
               return {
                   "nvidia_smi": execute_command("nvidia-smi", 20),
                   "devices": devices,
-                  "cuda_visible_devices": os.environ.get(
-                      "CUDA_VISIBLE_DEVICES"
-                  )
+                  "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES")
               }
 
           # 11. STORAGE INFO
           @mcp.tool
           def storage_info(path: str = "/") -> dict:
               """Get disk space and mounted filesystem information."""
-
               try:
                   usage = psutil.disk_usage(path)
-
                   return {
                       "path": path,
                       "total_gb": round(usage.total / 1024**3, 2),
@@ -591,36 +352,28 @@ jobs:
                       "percent": usage.percent,
                       "mounts": execute_command("df -h", 10)
                   }
-
               except Exception as exc:
                   return {"error": str(exc)}
 
           # 12. PYTHON EXECUTE
           @mcp.tool
-          def python_execute(
-              code: str,
-              timeout: int = 60
-          ) -> dict:
+          def python_execute(code: str, timeout: int = 60) -> dict:
               """Execute Python code in a separate Python process."""
-
               try:
                   result = subprocess.run(
                       [sys.executable, "-c", code],
                       cwd=str(WORKSPACE),
                       capture_output=True,
                       text=True,
-                      timeout=min(max(timeout, 1), 300)
+                      timeout=min(max(int(timeout), 1), 300)
                   )
-
                   return {
                       "returncode": result.returncode,
                       "stdout": result.stdout[-30000:],
                       "stderr": result.stderr[-10000:]
                   }
-
               except subprocess.TimeoutExpired:
                   return {"error": "Python execution timed out"}
-
               except Exception as exc:
                   return {"error": str(exc)}
 
@@ -628,11 +381,8 @@ jobs:
           @mcp.tool
           def downloads_directory() -> dict:
               """List the downloads directory."""
-
               DOWNLOADS.mkdir(parents=True, exist_ok=True)
-
               result = []
-
               for item in DOWNLOADS.iterdir():
                   try:
                       result.append({
@@ -643,33 +393,24 @@ jobs:
                       })
                   except OSError:
                       pass
-
-              return {
-                  "path": str(DOWNLOADS),
-                  "files": result
-              }
+              return {"path": str(DOWNLOADS), "files": result}
 
           # 14. ARCHIVE INFO
           @mcp.tool
           def archive_info(path: str) -> dict:
               """Inspect an archive using 7-Zip."""
-
               target = Path(path).expanduser()
-
               if not target.exists():
                   return {"error": f"File not found: {target}"}
-
               try:
-                  with target.open("rb") as f:
-                      signature = f.read(16).hex()
-
+                  with target.open("rb") as stream:
+                      signature = stream.read(16).hex()
                   result = subprocess.run(
                       ["7z", "l", "-slt", str(target)],
                       capture_output=True,
                       text=True,
                       timeout=120
                   )
-
                   return {
                       "path": str(target),
                       "size_bytes": target.stat().st_size,
@@ -678,7 +419,6 @@ jobs:
                       "listing": result.stdout[-30000:],
                       "error": result.stderr[-5000:]
                   }
-
               except Exception as exc:
                   return {"error": str(exc)}
 
@@ -687,136 +427,100 @@ jobs:
                   transport="http",
                   host="127.0.0.1",
                   port=8000,
-                  path="/mcp"
+                  path="/mcp",
+                  host_origin_protection=False,
+                  json_response=True,
+                  stateless_http=True
               )
           PY
 
           python -m py_compile "$GITHUB_WORKSPACE/mcp_server.py"
+          echo "MCP source generated and syntax check passed."
+          echo "14 MCP tools are defined."
 
-          echo "MCP server source created."
-          echo "Tools defined: 14"
-
-      # --------------------------------------------------
-      # 7. START AND VERIFY MCP SERVER
-      # --------------------------------------------------
       - name: Start and verify MCP server
         shell: bash
         run: |
           set -euo pipefail
-
           cd "$GITHUB_WORKSPACE"
 
           nohup python mcp_server.py \
             > "$GITHUB_WORKSPACE/logs/mcp.log" 2>&1 \
             < /dev/null &
-
           echo $! > "$GITHUB_WORKSPACE/logs/mcp.pid"
 
           python - <<'PY'
           import asyncio
-          import sys
           from fastmcp import Client
 
           URL = "http://127.0.0.1:8000/mcp"
 
           async def main():
               last_error = None
-
               for attempt in range(1, 61):
                   try:
                       async with Client(URL) as client:
                           tools = await client.list_tools()
                           names = [tool.name for tool in tools]
-
                           print("===== MCP TOOLS =====")
-
                           for name in names:
                               print(name)
-
                           if len(names) != 14:
-                              raise RuntimeError(
-                                  f"Expected 14 tools, got {len(names)}"
-                              )
-
-                          print("\nMCP SERVER READY")
-                          print("Endpoint:", URL)
+                              raise RuntimeError(f"Expected 14 tools, got {len(names)}")
+                          print("LOCAL MCP TEST: SUCCESS")
                           print("Tool count:", len(names))
                           return
-
                   except Exception as exc:
                       last_error = exc
-                      print(
-                          f"Waiting for MCP server "
-                          f"({attempt}/60): {exc}"
-                      )
+                      print(f"Waiting for MCP ({attempt}/60): {exc}")
                       await asyncio.sleep(2)
-
-              raise RuntimeError(
-                  f"MCP server failed to start: {last_error}"
-              )
+              raise RuntimeError(f"MCP failed to start: {last_error}")
 
           asyncio.run(main())
           PY
 
-          echo "===== MCP SERVER LOG ====="
           tail -50 "$GITHUB_WORKSPACE/logs/mcp.log"
 
-      # --------------------------------------------------
-      # 8. INSTALL CLOUDFLARED
-      # --------------------------------------------------
-      - name: Install Cloudflared
+      - name: Install Cloudflared Quick Tunnel client
         shell: bash
         run: |
           set -euo pipefail
-
           BINARY="/tmp/cloudflared-linux-amd64"
-
           URL="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
-
           rm -f "$BINARY"
 
           for attempt in $(seq 1 8); do
-            echo "Cloudflared download attempt $attempt/8"
-
+            echo "cloudflared download attempt $attempt/8"
             if curl -fL \
               --connect-timeout 20 \
               --max-time 180 \
               --retry 3 \
               --retry-all-errors \
               --retry-delay 3 \
-              "$URL" \
-              -o "$BINARY"; then
-
+              "$URL" -o "$BINARY"; then
               if [ -s "$BINARY" ]; then
                 break
               fi
             fi
-
             rm -f "$BINARY"
             sleep 5
           done
 
           if [ ! -s "$BINARY" ]; then
-            echo "ERROR: Could not download cloudflared."
+            echo "FATAL: Could not download cloudflared."
             exit 1
           fi
 
           sudo install -m 0755 "$BINARY" /usr/local/bin/cloudflared
-
           command -v cloudflared
           cloudflared --version
 
-      # --------------------------------------------------
-      # 9. START CLOUDFLARE QUICK TUNNEL
-      # --------------------------------------------------
-      - name: Start dedicated MCP Quick Tunnel
+      - name: Start dedicated MCP Cloudflare Quick Tunnel
         shell: bash
         run: |
           set -euo pipefail
-
           LOG="$GITHUB_WORKSPACE/logs/cloudflared-mcp.log"
           PIDFILE="$GITHUB_WORKSPACE/logs/cloudflared-mcp.pid"
-
           rm -f "$LOG" "$PIDFILE"
 
           nohup cloudflared tunnel \
@@ -828,48 +532,32 @@ jobs:
             < /dev/null &
 
           echo $! > "$PIDFILE"
-
           PID="$(cat "$PIDFILE")"
           MCP_HOST=""
 
-          for i in $(seq 1 120); do
-
+          for attempt in $(seq 1 120); do
             if ! kill -0 "$PID" 2>/dev/null; then
-              echo "ERROR: Cloudflared process stopped."
+              echo "FATAL: cloudflared stopped before registering."
               cat "$LOG"
               exit 1
             fi
 
-            MCP_HOST="$(
-              grep -Eo 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' \
-                "$LOG" 2>/dev/null \
-                | head -1 \
-                | sed 's#https://##' || true
-            )"
+            MCP_HOST="$(grep -Eo 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' "$LOG" 2>/dev/null | head -1 | sed 's#https://##' || true)"
 
-            if [ -n "$MCP_HOST" ] && \
-               grep -q "Registered tunnel connection" "$LOG"; then
+            if [ -n "$MCP_HOST" ] && grep -q "Registered tunnel connection" "$LOG"; then
               break
             fi
-
             sleep 2
           done
 
-          if [ -z "$MCP_HOST" ]; then
-            echo "ERROR: Quick Tunnel URL was not created."
-            cat "$LOG"
-            exit 1
-          fi
-
-          if ! grep -q "Registered tunnel connection" "$LOG"; then
-            echo "ERROR: Tunnel connection was not registered."
+          if [ -z "$MCP_HOST" ] || ! grep -q "Registered tunnel connection" "$LOG"; then
+            echo "FATAL: Quick Tunnel registration was not confirmed."
             cat "$LOG"
             exit 1
           fi
 
           MCP_URL="https://${MCP_HOST}/mcp"
-
-          echo "$MCP_URL" > "$GITHUB_WORKSPACE/MCP_URL.txt"
+          printf '%s\n' "$MCP_URL" > "$GITHUB_WORKSPACE/MCP_URL.txt"
           echo "MCP_URL=$MCP_URL" >> "$GITHUB_ENV"
 
           {
@@ -877,61 +565,146 @@ jobs:
             echo ""
             echo "**MCP URL:** $MCP_URL"
             echo ""
-            echo "**Destination:** \`127.0.0.1:8000/mcp\`"
+            echo "**Transport:** Streamable HTTP, JSON response, stateless"
+            echo ""
+            echo '**Local destination:** `http://127.0.0.1:8000/mcp`'
             echo ""
             echo "**Tunnel registration:** SUCCESS"
           } >> "$GITHUB_STEP_SUMMARY"
 
-          echo ""
           echo "=============================================="
-          echo "           DEDICATED MCP TUNNEL"
-          echo "=============================================="
-          echo "MCP URL: $MCP_URL"
+          echo "DEDICATED MCP QUICK TUNNEL"
+          echo "$MCP_URL"
           echo "Destination: http://127.0.0.1:8000"
           echo "Registration: SUCCESS"
           echo "=============================================="
 
-          echo "===== NON-BLOCKING DNS CHECK ====="
+          echo "===== CLOUDflARED LOG ====="
+          tail -45 "$LOG"
 
-          if timeout 8 getent hosts "$MCP_HOST"; then
-            echo "DNS lookup succeeded."
-          else
-            echo "DNS lookup failed on runner; not treating this as tunnel failure."
-          fi
-
-          echo "===== CLOUDFLARED LOG ====="
-          tail -50 "$LOG"
-
-      # --------------------------------------------------
-      # 10. FINAL VERIFICATION
-      # --------------------------------------------------
-      - name: Verify MCP and tunnel
+      - name: Verify public MCP endpoint through DNS-over-HTTPS
         shell: bash
         run: |
           set -euo pipefail
+          python - <<'PY'
+          import os
+          import json
+          import time
+          import subprocess
+          import tempfile
+          from pathlib import Path
+          from urllib.parse import urlparse
+          import requests
 
+          mcp_url = os.environ["MCP_URL"]
+          host = urlparse(mcp_url).hostname
+          if not host:
+              raise SystemExit("MCP URL has no hostname")
+
+          payload = json.dumps({
+              "jsonrpc": "2.0",
+              "id": 1,
+              "method": "initialize",
+              "params": {
+                  "protocolVersion": "2025-03-26",
+                  "capabilities": {},
+                  "clientInfo": {"name": "github-actions-public-check", "version": "1.0"}
+              }
+          })
+
+          success = False
+          session = requests.Session()
+
+          for attempt in range(1, 13):
+              print(f"Public endpoint check {attempt}/12: {host}")
+              try:
+                  dns = session.get(
+                      "https://dns.google/resolve",
+                      params={"name": host, "type": "A"},
+                      headers={"accept": "application/dns-json"},
+                      timeout=12
+                  )
+                  dns.raise_for_status()
+                  answers = dns.json().get("Answer", [])
+                  ips = [item["data"] for item in answers if item.get("type") == 1]
+
+                  if not ips:
+                      print("Public DNS has not returned an IPv4 record yet.")
+                      time.sleep(5)
+                      continue
+
+                  for ip in ips:
+                      with tempfile.NamedTemporaryFile(mode="w", delete=False) as response_file:
+                          response_path = response_file.name
+
+                      command = [
+                          "curl", "--silent", "--show-error",
+                          "--connect-timeout", "10",
+                          "--max-time", "25",
+                          "--resolve", f"{host}:443:{ip}",
+                          "-X", "POST", mcp_url,
+                          "-H", "Content-Type: application/json",
+                          "-H", "Accept: application/json, text/event-stream",
+                          "--data-binary", payload,
+                          "-o", response_path,
+                          "-w", "%{http_code}"
+                      ]
+
+                      result = subprocess.run(command, capture_output=True, text=True)
+                      status = result.stdout.strip()
+                      body = Path(response_path).read_text(errors="replace")
+                      Path(response_path).unlink(missing_ok=True)
+
+                      print(f"Probe IP {ip}: HTTP {status or 'no response'}")
+                      if result.returncode == 0 and status == "200":
+                          try:
+                              parsed = json.loads(body)
+                          except Exception:
+                              parsed = {}
+                          if isinstance(parsed, dict) and "result" in parsed:
+                              print("PUBLIC MCP INITIALIZE: SUCCESS")
+                              print("Response:", json.dumps(parsed.get("result", {}))[:1200])
+                              success = True
+                              break
+                          print("HTTP 200 received, but response was not a JSON-RPC initialize result.")
+                          print(body[:1200])
+                      else:
+                          print((result.stderr or body)[:1200])
+
+                  if success:
+                      break
+
+              except Exception as exc:
+                  print("Public probe error:", repr(exc))
+
+              time.sleep(5)
+
+          if not success:
+              print("WARNING: Public probe could not confirm MCP initialization.")
+              print("The tunnel process is registered; check the URL from an external network if connection still fails.")
+          PY
+
+      - name: Verify MCP and tunnel processes
+        shell: bash
+        run: |
+          set -euo pipefail
           echo "===== MCP SERVER ====="
           kill -0 "$(cat "$GITHUB_WORKSPACE/logs/mcp.pid")"
-          echo "MCP server running."
+          echo "MCP server is running on 127.0.0.1:8000"
 
           echo "===== CLOUDFLARED ====="
           kill -0 "$(cat "$GITHUB_WORKSPACE/logs/cloudflared-mcp.pid")"
-          echo "Cloudflare tunnel running."
+          echo "Dedicated MCP tunnel process is running"
 
-          echo "===== MCP ADDRESS ====="
+          echo "===== MCP URL ====="
           cat "$GITHUB_WORKSPACE/MCP_URL.txt"
 
           echo "===== EXTRACTED CONTENT ====="
-          find "$GITHUB_WORKSPACE/extracted" \
-            -maxdepth 5 \
-            -type f \
-            | head -100
+          find "$GITHUB_WORKSPACE/extracted" -maxdepth 5 -type f | head -100
 
           echo "===== LOG FILES ====="
           ls -lh "$GITHUB_WORKSPACE/logs"
 
-      # --------------------------------------------------
-      # 11. DEBUG TERMINAL MUST BE LAST
-      # --------------------------------------------------
+      # Debug Terminal must stay last. Its trycloudflare URL is NOT the MCP URL.
       - name: Start Debug Terminal
         uses: forgotenmywin/action-debug@main

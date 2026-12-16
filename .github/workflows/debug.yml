@@ -1,5 +1,5 @@
 
-name: Linux Remote MCP + Cloudflare Tunnel
+name: Linux Remote MCP + TryCloudflare
 
 on:
   workflow_dispatch:
@@ -12,19 +12,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 360
 
-    env:
-      MCP_AUTH_TOKEN: ${{ secrets.MCP_AUTH_TOKEN }}
-      DRIVE_FILE_ID: 15p2lWWx3xWx-8SthasWbFbyj284FY0Ph
-
     steps:
-      - name: Check Authentication Secret
-        shell: bash
-        run: |
-          if [ -z "$MCP_AUTH_TOKEN" ]; then
-            echo "ERROR: Add MCP_AUTH_TOKEN in GitHub repository secrets."
-            exit 1
-          fi
-
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
@@ -47,9 +35,9 @@ jobs:
 
       - name: Create Directories
         run: |
-          mkdir -p "$GITHUB_WORKSPACE/downloads"
-          mkdir -p "$GITHUB_WORKSPACE/extracted"
-          mkdir -p "$GITHUB_WORKSPACE/linux-mcp"
+          mkdir -p downloads
+          mkdir -p extracted
+          mkdir -p linux-mcp
 
       - name: Download Google Drive File
         shell: bash
@@ -57,41 +45,41 @@ jobs:
           set -e
           source .venv/bin/activate
 
-          gdown "https://drive.google.com/uc?id=${DRIVE_FILE_ID}" \
+          gdown \
+            "https://drive.google.com/uc?id=15p2lWWx3xWx-8SthasWbFbyj284FY0Ph" \
             -O "$GITHUB_WORKSPACE/downloads/drive_file"
 
-          if [ ! -s "$GITHUB_WORKSPACE/downloads/drive_file" ]; then
+          if [ ! -s downloads/drive_file ]; then
             echo "ERROR: Download failed or file is empty."
             exit 1
           fi
 
           echo "===== DOWNLOADED FILE ====="
-          ls -lh "$GITHUB_WORKSPACE/downloads"
-          file "$GITHUB_WORKSPACE/downloads/drive_file"
+          ls -lh downloads/
+          file downloads/drive_file
 
       - name: Extract Downloaded Archive
         shell: bash
         run: |
           set -e
 
-          FILE="$GITHUB_WORKSPACE/downloads/drive_file"
-          DEST="$GITHUB_WORKSPACE/extracted"
+          FILE="downloads/drive_file"
 
           if unzip -t "$FILE" >/dev/null 2>&1; then
             echo "ZIP archive detected."
-            unzip -q "$FILE" -d "$DEST"
+            unzip -q "$FILE" -d extracted
 
           elif 7z t "$FILE" >/dev/null 2>&1; then
-            echo "7z-compatible archive detected."
-            7z x "$FILE" -o"$DEST" -y
+            echo "7z archive detected."
+            7z x "$FILE" -oextracted -y
 
           else
-            echo "File is not a supported ZIP/7z archive."
+            echo "Unsupported archive format."
             echo "Original file remains in downloads."
           fi
 
           echo "===== EXTRACTED FILES ====="
-          find "$DEST" -maxdepth 3 -type f | head -100
+          find extracted -maxdepth 3 -type f | head -100
 
       - name: Create Linux MCP Server
         shell: bash
@@ -99,62 +87,21 @@ jobs:
           cat > server.py <<'PY'
           import os
           import sys
-          import json
-          import time
           import glob
+          import time
           import socket
           import platform
           import subprocess
           from pathlib import Path
-          from typing import Optional
 
           import psutil
           import uvicorn
           from fastmcp import FastMCP
 
-
-          TOKEN = os.environ.get("MCP_AUTH_TOKEN")
-
-          if not TOKEN:
-              raise RuntimeError("MCP_AUTH_TOKEN is missing")
-
           mcp = FastMCP(
               name="Linux Remote MCP",
-              instructions=(
-                  "Remote Linux administration MCP server. "
-                  "Use tools carefully when changing files or processes."
-              )
+              instructions="Remote Linux administration MCP server."
           )
-
-
-          class BearerAuthMiddleware:
-              def __init__(self, app, token):
-                  self.app = app
-                  self.expected = ("Bearer " + token).encode()
-
-              async def __call__(self, scope, receive, send):
-                  if scope["type"] == "http":
-                      headers = dict(scope.get("headers", []))
-                      supplied = headers.get(b"authorization", b"")
-
-                      if supplied != self.expected:
-                          body = b'{"error":"Unauthorized"}'
-                          await send({
-                              "type": "http.response.start",
-                              "status": 401,
-                              "headers": [
-                                  (b"content-type", b"application/json"),
-                                  (b"content-length", str(len(body)).encode()),
-                              ],
-                          })
-                          await send({
-                              "type": "http.response.body",
-                              "body": body,
-                          })
-                          return
-
-                  await self.app(scope, receive, send)
-
 
           def run_command(command, timeout=60):
               result = subprocess.run(
@@ -163,16 +110,16 @@ jobs:
                   text=True,
                   timeout=max(1, min(int(timeout), 300))
               )
+
               return {
                   "returncode": result.returncode,
                   "stdout": result.stdout[-30000:],
                   "stderr": result.stderr[-15000:]
               }
 
-
           @mcp.tool
           def terminal(command: str, timeout: int = 60) -> dict:
-              """Execute a Bash command on the Linux runner."""
+              """Execute a Bash command."""
               try:
                   return run_command(command, timeout)
               except subprocess.TimeoutExpired:
@@ -180,10 +127,9 @@ jobs:
               except Exception as e:
                   return {"error": str(e)}
 
-
           @mcp.tool
           def system_info() -> dict:
-              """Get Linux, CPU, memory and boot information."""
+              """Get Linux system information."""
               return {
                   "platform": platform.platform(),
                   "system": platform.system(),
@@ -198,14 +144,14 @@ jobs:
                   "uptime_seconds": time.time() - psutil.boot_time()
               }
 
-
           @mcp.tool
-          def list_processes(limit: int = 50) -> list:
+          def list_processes(limit: int = 100) -> list:
               """List running processes."""
               result = []
 
               for p in psutil.process_iter(
-                  ["pid", "name", "username", "status", "cpu_percent", "memory_info"]
+                  ["pid", "name", "username", "status",
+                   "cpu_percent", "memory_info"]
               ):
                   try:
                       item = p.info
@@ -218,10 +164,9 @@ jobs:
 
               return result[:max(1, min(limit, 500))]
 
-
           @mcp.tool
           def process_control(pid: int, action: str) -> dict:
-              """Control a process: terminate, kill, suspend or resume."""
+              """Terminate, kill, suspend or resume a process."""
               try:
                   p = psutil.Process(pid)
 
@@ -240,10 +185,9 @@ jobs:
               except Exception as e:
                   return {"error": str(e)}
 
-
           @mcp.tool
           def list_files(path: str = ".", recursive: bool = False) -> list:
-              """List files and folders at a path."""
+              """List files and directories."""
               p = Path(path).expanduser()
 
               if not p.exists():
@@ -276,7 +220,6 @@ jobs:
 
               return result
 
-
           @mcp.tool
           def read_file(path: str, max_bytes: int = 100000) -> dict:
               """Read a text file."""
@@ -290,16 +233,14 @@ jobs:
               except Exception as e:
                   return {"error": str(e)}
 
-
           @mcp.tool
           def write_file(path: str, content: str, append: bool = False) -> dict:
-              """Write or append text to a file."""
+              """Write or append to a text file."""
               try:
                   p = Path(path).expanduser()
                   p.parent.mkdir(parents=True, exist_ok=True)
-                  mode = "a" if append else "w"
 
-                  with p.open(mode, encoding="utf-8") as f:
+                  with p.open("a" if append else "w", encoding="utf-8") as f:
                       f.write(content)
 
                   return {
@@ -310,14 +251,13 @@ jobs:
               except Exception as e:
                   return {"error": str(e)}
 
-
           @mcp.tool
           def find_files(
               pattern: str,
               directory: str = ".",
               limit: int = 200
           ) -> list:
-              """Find files using a glob pattern."""
+              """Search for files using a glob pattern."""
               base = str(Path(directory).expanduser())
               results = []
 
@@ -331,10 +271,9 @@ jobs:
 
               return results
 
-
           @mcp.tool
           def network_info() -> dict:
-              """Get network interface and address information."""
+              """Get network interface information."""
               interfaces = {}
 
               for name, addresses in psutil.net_if_addrs().items():
@@ -356,40 +295,39 @@ jobs:
                   "io": psutil.net_io_counters()._asdict()
               }
 
-
           @mcp.tool
           def gpu_info() -> dict:
-              """Inspect available GPUs and NVIDIA status."""
-              commands = {
-                  "nvidia": "nvidia-smi",
-                  "pci": "lspci | grep -Ei 'vga|3d|display' || true",
-                  "vulkan": "vulkaninfo --summary 2>/dev/null | head -80 || true"
-              }
-
+              """Inspect available GPUs."""
               return {
-                  name: run_command(command, 15)
-                  for name, command in commands.items()
+                  "nvidia": run_command("nvidia-smi", 15),
+                  "pci": run_command(
+                      "lspci | grep -Ei 'vga|3d|display' || true", 15
+                  ),
+                  "vulkan": run_command(
+                      "vulkaninfo --summary 2>/dev/null | head -80 || true",
+                      15
+                  )
               }
-
 
           @mcp.tool
           def storage_info() -> dict:
-              """Get disk usage and mounted filesystems."""
+              """Get disk and filesystem information."""
               return {
                   "partitions": [
                       p._asdict() for p in psutil.disk_partitions()
                   ],
                   "usage": {
-                      p.mountpoint: psutil.disk_usage(p.mountpoint)._asdict()
+                      p.mountpoint: psutil.disk_usage(
+                          p.mountpoint
+                      )._asdict()
                       for p in psutil.disk_partitions()
                       if os.path.exists(p.mountpoint)
                   }
               }
 
-
           @mcp.tool
           def python_execute(code: str, timeout: int = 60) -> dict:
-              """Execute Python code in a separate Python process."""
+              """Execute Python code in a separate process."""
               try:
                   result = subprocess.run(
                       [sys.executable, "-c", code],
@@ -397,6 +335,7 @@ jobs:
                       text=True,
                       timeout=max(1, min(timeout, 300))
                   )
+
                   return {
                       "returncode": result.returncode,
                       "stdout": result.stdout[-30000:],
@@ -407,10 +346,9 @@ jobs:
               except Exception as e:
                   return {"error": str(e)}
 
-
           @mcp.tool
           def downloads_directory() -> dict:
-              """Inspect downloaded and extracted project files."""
+              """Inspect downloaded and extracted files."""
               base = Path(os.environ["GITHUB_WORKSPACE"])
               result = {}
 
@@ -433,7 +371,6 @@ jobs:
 
               return result
 
-
           @mcp.tool
           def runner_environment() -> dict:
               """Get GitHub runner environment details."""
@@ -445,19 +382,13 @@ jobs:
                   "CI"
               ]
 
-              return {
-                  k: os.environ.get(k)
-                  for k in keys
-              }
-
+              return {k: os.environ.get(k) for k in keys}
 
           if __name__ == "__main__":
               app = mcp.http_app(
                   path="/mcp",
                   transport="streamable-http"
               )
-
-              app = BearerAuthMiddleware(app, TOKEN)
 
               uvicorn.run(
                   app,
@@ -470,7 +401,7 @@ jobs:
           source .venv/bin/activate
           python -m py_compile server.py
 
-      - name: Start Linux MCP Server
+      - name: Start Linux MCP
         shell: bash
         run: |
           set -e
@@ -483,25 +414,29 @@ jobs:
 
           for i in $(seq 1 30); do
             if ! kill -0 "$(cat /tmp/linux-mcp.pid)" 2>/dev/null; then
-              echo "MCP process exited."
               cat /tmp/linux-mcp.log
               exit 1
             fi
 
-            if curl -s -o /dev/null \
-              -w "%{http_code}" http://127.0.0.1:8000/mcp \
-              | grep -qE '401|405'; then
+            CODE=$(curl -s -o /dev/null \
+              -w "%{http_code}" \
+              http://127.0.0.1:8000/mcp || true)
+
+            if [ "$CODE" = "401" ] || \
+               [ "$CODE" = "405" ] || \
+               [ "$CODE" = "400" ]; then
               echo "MCP server is responding."
-              break
+              exit 0
             fi
 
             sleep 2
           done
 
-          kill -0 "$(cat /tmp/linux-mcp.pid)"
-          echo "MCP server started on port 8000."
+          echo "MCP startup check failed."
+          cat /tmp/linux-mcp.log
+          exit 1
 
-      - name: Install Cloudflare Tunnel
+      - name: Install Cloudflare
         shell: bash
         run: |
           set -e
@@ -514,7 +449,7 @@ jobs:
 
           cloudflared --version
 
-      - name: Start Cloudflare Quick Tunnel
+      - name: Start TryCloudflare Tunnel
         shell: bash
         run: |
           set -e
@@ -528,7 +463,7 @@ jobs:
 
           echo $! > /tmp/cloudflared.pid
 
-          echo "Waiting for Cloudflare URL..."
+          echo "Waiting for public tunnel URL..."
 
           URL=""
 
@@ -545,7 +480,7 @@ jobs:
             fi
 
             if ! kill -0 "$(cat /tmp/cloudflared.pid)" 2>/dev/null; then
-              echo "Cloudflare process exited."
+              echo "Cloudflare tunnel stopped."
               cat /tmp/cloudflared-console.log
               exit 1
             fi
@@ -554,7 +489,7 @@ jobs:
           done
 
           if [ -z "$URL" ]; then
-            echo "ERROR: Could not obtain a trycloudflare URL."
+            echo "ERROR: No Cloudflare URL generated."
             cat /tmp/cloudflared.log || true
             cat /tmp/cloudflared-console.log || true
             exit 1
@@ -564,12 +499,12 @@ jobs:
 
           echo ""
           echo "=================================================="
-          echo "             REMOTE MCP IS READY"
+          echo "              REMOTE MCP READY"
           echo "=================================================="
           echo ""
           echo "MCP URL: ${URL}/mcp"
           echo "Transport: Streamable HTTP"
-          echo "Authentication: Bearer Token"
+          echo "Authentication: DISABLED"
           echo ""
           echo "=================================================="
 
@@ -589,10 +524,10 @@ jobs:
           echo "===== DOWNLOADS ====="
           ls -lah downloads/ || true
 
-          echo "===== MCP STATUS ====="
+          echo "===== MCP PROCESS ====="
           ps aux | grep '[s]erver.py' || true
 
-          echo "===== TUNNEL STATUS ====="
+          echo "===== CLOUDFLARE ====="
           ps aux | grep '[c]loudflared' || true
 
       - name: Start Debug Terminal
@@ -601,8 +536,8 @@ jobs:
       - name: Keep Runner Alive
         shell: bash
         run: |
-          echo "Remote MCP is running."
-          echo "URL: $MCP_PUBLIC_URL"
+          echo "Linux Remote MCP is running."
+          echo "MCP URL: $MCP_PUBLIC_URL"
 
           while true; do
             sleep 60

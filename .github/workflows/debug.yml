@@ -1,5 +1,5 @@
 
-name: Linux MCP + Google Drive RAR5 + Debug Terminal
+name: Linux MCP + Google Drive + Cloudflare + Debug
 
 on:
   workflow_dispatch:
@@ -27,13 +27,9 @@ jobs:
             xz-utils tar ca-certificates \
             python3 python3-venv python3-pip
 
-          mkdir -p "$GITHUB_WORKSPACE/downloads"
-          mkdir -p "$GITHUB_WORKSPACE/extracted"
-          mkdir -p "$GITHUB_WORKSPACE/tools"
-          mkdir -p "$GITHUB_WORKSPACE/logs"
+          mkdir -p downloads extracted tools logs
 
           echo "Linux environment ready."
-          echo "Workspace: $GITHUB_WORKSPACE"
           df -h
 
       # 2. Download Google Drive archive
@@ -45,17 +41,14 @@ jobs:
           FILE_ID="15p2lWWx3xWx-8SthasWbFbyj284FY0Ph"
           ARCHIVE="$GITHUB_WORKSPACE/downloads/archive.rar"
 
-          python3 -m venv "$GITHUB_WORKSPACE/tools/download-venv"
+          python3 -m venv tools/download-venv
 
-          "$GITHUB_WORKSPACE/tools/download-venv/bin/pip" \
-            install --upgrade pip
+          tools/download-venv/bin/pip install --upgrade pip
+          tools/download-venv/bin/pip install gdown==6.5.2
 
-          "$GITHUB_WORKSPACE/tools/download-venv/bin/pip" \
-            install gdown==6.5.2
+          echo "Downloading archive..."
 
-          echo "Downloading Google Drive archive..."
-
-          "$GITHUB_WORKSPACE/tools/download-venv/bin/gdown" \
+          tools/download-venv/bin/gdown \
             "$FILE_ID" \
             -O "$ARCHIVE" \
             --continue \
@@ -63,7 +56,6 @@ jobs:
 
           test -s "$ARCHIVE"
 
-          echo "Download completed."
           ls -lh "$ARCHIVE"
           file "$ARCHIVE"
 
@@ -76,16 +68,14 @@ jobs:
           with p.open("rb") as f:
               header = f.read(16)
 
-          print("File signature:", header.hex(" "))
+          print("Signature:", header.hex(" "))
 
           if header.startswith(bytes.fromhex("52 61 72 21 1a 07 01 00")):
-              print("Valid RAR5 archive detected.")
+              print("RAR5 archive detected.")
           elif header.startswith(bytes.fromhex("52 61 72 21 1a 07 00")):
-              print("Valid RAR4 archive detected.")
+              print("RAR4 archive detected.")
           else:
-              raise SystemExit(
-                  "ERROR: Downloaded file is not a valid RAR archive."
-              )
+              raise SystemExit("Invalid RAR archive.")
           PY
 
       # 3. Install 7-Zip
@@ -94,20 +84,19 @@ jobs:
         run: |
           set -euo pipefail
 
-          mkdir -p "$GITHUB_WORKSPACE/tools/7zip"
+          mkdir -p tools/7zip
 
           curl -fL \
             "https://www.7-zip.org/a/7z2501-linux-x64.tar.xz" \
             -o /tmp/7zip.tar.xz
 
-          tar -xJf /tmp/7zip.tar.xz \
-            -C "$GITHUB_WORKSPACE/tools/7zip"
+          tar -xJf /tmp/7zip.tar.xz -C tools/7zip
 
-          chmod +x "$GITHUB_WORKSPACE/tools/7zip/7zz"
+          chmod +x tools/7zip/7zz
 
-          "$GITHUB_WORKSPACE/tools/7zip/7zz" i | head -n 10
+          tools/7zip/7zz i | head -n 10
 
-      # 4. Test and extract archive
+      # 4. Extract archive
       - name: Test and extract RAR archive
         shell: bash
         run: |
@@ -119,7 +108,7 @@ jobs:
 
           RAR_PASSWORD="soft98.ir"
 
-          echo "Testing archive integrity..."
+          echo "Testing archive..."
 
           "$SEVENZIP" t "$ARCHIVE" "-p${RAR_PASSWORD}"
 
@@ -132,10 +121,8 @@ jobs:
 
           echo "Extraction completed."
 
-          echo "Extracted size:"
           du -sh "$OUT"
 
-          echo "Extracted files:"
           find "$OUT" -maxdepth 3 -type f | head -n 100
 
       # 5. Install MCP dependencies
@@ -144,15 +131,15 @@ jobs:
         run: |
           set -euo pipefail
 
-          python3 -m venv "$GITHUB_WORKSPACE/tools/mcp-venv"
+          python3 -m venv tools/mcp-venv
 
-          "$GITHUB_WORKSPACE/tools/mcp-venv/bin/pip" \
-            install --upgrade pip
+          tools/mcp-venv/bin/pip install --upgrade pip
 
-          "$GITHUB_WORKSPACE/tools/mcp-venv/bin/pip" \
-            install fastmcp==4.2.10 psutil
+          tools/mcp-venv/bin/pip install \
+            fastmcp==4.2.10 \
+            psutil
 
-      # 6. Create MCP server
+      # 6. Create 14-tool MCP server
       - name: Create Linux MCP server
         shell: bash
         run: |
@@ -167,8 +154,8 @@ jobs:
           import socket
           import platform
           import subprocess
-          from pathlib import Path
 
+          from pathlib import Path
           import psutil
           from fastmcp import FastMCP
 
@@ -220,7 +207,6 @@ jobs:
               return json.dumps({
                   "system": platform.system(),
                   "release": platform.release(),
-                  "version": platform.version(),
                   "machine": platform.machine(),
                   "python": sys.version,
                   "cpu_count": os.cpu_count(),
@@ -234,12 +220,8 @@ jobs:
               data = []
 
               for p in psutil.process_iter([
-                  "pid",
-                  "name",
-                  "username",
-                  "status",
-                  "cpu_percent",
-                  "memory_percent"
+                  "pid", "name", "username",
+                  "status", "cpu_percent", "memory_percent"
               ]):
                   try:
                       data.append(p.info)
@@ -250,7 +232,7 @@ jobs:
 
           @mcp.tool
           def process_control(pid: int, action: str) -> str:
-              """Terminate or kill a process by PID."""
+              """Terminate or kill a process."""
               try:
                   p = psutil.Process(pid)
 
@@ -268,7 +250,7 @@ jobs:
 
           @mcp.tool
           def list_files(path: str = ".") -> str:
-              """List files and folders inside the workspace."""
+              """List files inside the workspace."""
               try:
                   p = safe_path(path)
 
@@ -278,14 +260,16 @@ jobs:
                   if p.is_file():
                       return str(p)
 
-                  return json.dumps([
-                      {
+                  result = []
+
+                  for x in p.iterdir():
+                      result.append({
                           "name": x.name,
                           "type": "directory" if x.is_dir() else "file",
                           "size": x.stat().st_size if x.is_file() else None
-                      }
-                      for x in p.iterdir()
-                  ], ensure_ascii=False)
+                      })
+
+                  return json.dumps(result, ensure_ascii=False)
 
               except Exception as e:
                   return str(e)
@@ -313,7 +297,7 @@ jobs:
 
           @mcp.tool
           def find_files(root: str, pattern: str) -> str:
-              """Find files matching a pattern inside the workspace."""
+              """Find files matching a pattern."""
               try:
                   p = safe_path(root)
 
@@ -328,13 +312,12 @@ jobs:
 
           @mcp.tool
           def network_info() -> str:
-              """Get network interface and IP information."""
+              """Get network interface information."""
               return json.dumps({
                   "hostname": socket.gethostname(),
                   "addresses": {
                       name: [
-                          addr.address
-                          for addr in addresses
+                          addr.address for addr in addresses
                       ]
                       for name, addresses in psutil.net_if_addrs().items()
                   }
@@ -417,7 +400,7 @@ jobs:
           echo "MCP server source created."
           echo "Available tools: 14"
 
-      # 7. Start MCP server and verify local port
+      # 7. Start MCP server
       - name: Start and verify MCP server
         shell: bash
         run: |
@@ -439,6 +422,7 @@ jobs:
           READY=0
 
           for i in $(seq 1 60); do
+
             if ! kill -0 "$MCP_PID" 2>/dev/null; then
               echo "MCP process stopped."
               cat logs/mcp.log
@@ -488,7 +472,7 @@ jobs:
 
           cloudflared --version
 
-      # 9. Start Cloudflare tunnel and verify registration
+      # 9. Start and verify Cloudflare tunnel
       - name: Start and verify MCP Cloudflare Tunnel
         shell: bash
         run: |
@@ -497,27 +481,26 @@ jobs:
           cd "$GITHUB_WORKSPACE"
 
           LOG="$GITHUB_WORKSPACE/logs/cloudflared-mcp.log"
-
           rm -f "$LOG"
 
+          # Start Quick Tunnel
           nohup cloudflared tunnel \
             --no-autoupdate \
             --protocol http2 \
             --loglevel info \
             --url http://127.0.0.1:8000 \
-            > "$LOG" 2>&1 \
-            < /dev/null &
+            > "$LOG" 2>&1 < /dev/null &
 
           TUNNEL_PID=$!
           echo "$TUNNEL_PID" > cloudflared-mcp.pid
 
-          echo "Waiting for Quick Tunnel URL..."
-
+          # Wait for the generated hostname
           MCP_HOST=""
 
-          for i in $(seq 1 120); do
+          echo "Waiting for Quick Tunnel URL..."
+
+          for i in $(seq 1 60); do
             if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
-              echo "Cloudflared stopped."
               cat "$LOG"
               exit 1
             fi
@@ -534,20 +517,24 @@ jobs:
           done
 
           if [ -z "$MCP_HOST" ]; then
-            echo "Could not obtain a Quick Tunnel URL."
+            echo "Tunnel URL was not generated."
             cat "$LOG"
             exit 1
           fi
 
-          echo "Tunnel URL found: $MCP_HOST"
+          MCP_DOMAIN="${MCP_HOST#https://}"
+          MCP_URL="${MCP_HOST}/mcp"
 
-          echo "Waiting for Cloudflare tunnel connection..."
+          echo "Generated tunnel: $MCP_URL"
+
+          # Wait for tunnel registration
+          echo "Waiting for Cloudflare registration..."
 
           REGISTERED=0
 
-          for i in $(seq 1 90); do
+          for i in $(seq 1 60); do
+
             if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
-              echo "Cloudflared stopped before registration."
               cat "$LOG"
               exit 1
             fi
@@ -561,35 +548,118 @@ jobs:
           done
 
           if [ "$REGISTERED" -ne 1 ]; then
-            echo "Tunnel connection was not registered."
+            echo "Tunnel registration failed."
             cat "$LOG"
             exit 1
           fi
 
-          MCP_URL="${MCP_HOST}/mcp"
+          echo "Cloudflare registration: PASS"
 
-          echo "Waiting for public DNS..."
+          # Prepare DNS response parser
+          cat > /tmp/parse_dns.py <<'PY'
+          import json
+          import sys
 
-          DNS_OK=0
+          try:
+              data = json.load(sys.stdin)
+          except Exception:
+              sys.exit(1)
 
-          for i in $(seq 1 180); do
-            if getent ahosts "${MCP_HOST#https://}" >/dev/null 2>&1; then
-              DNS_OK=1
+          if data.get("Status") != 0:
+              sys.exit(1)
+
+          answers = data.get("Answer", [])
+
+          # Prefer IPv4 A record.
+          for item in answers:
+              if item.get("type") == 1:
+                  print("A " + item["data"])
+                  sys.exit(0)
+
+          # Follow CNAME when no A record is present.
+          for item in answers:
+              if item.get("type") == 5:
+                  print("CNAME " + item["data"].rstrip("."))
+                  sys.exit(0)
+
+          sys.exit(1)
+          PY
+
+          # Query public DNS, following CNAME records
+          echo "Resolving public DNS..."
+
+          EDGE_IP=""
+
+          for attempt in $(seq 1 20); do
+
+            DNS_NAME="$MCP_DOMAIN"
+
+            for depth in $(seq 1 8); do
+
+              RECORD=""
+
+              # Cloudflare DNS-over-HTTPS
+              DNS_JSON=$(curl -fsS \
+                --connect-timeout 8 \
+                --max-time 12 \
+                --resolve cloudflare-dns.com:443:1.1.1.1 \
+                -H "accept: application/dns-json" \
+                "https://cloudflare-dns.com/dns-query?name=${DNS_NAME}&type=A" \
+                || true)
+
+              RECORD=$(printf '%s' "$DNS_JSON" | \
+                python3 /tmp/parse_dns.py 2>/dev/null || true)
+
+              # Google DNS-over-HTTPS fallback
+              if [ -z "$RECORD" ]; then
+
+                DNS_JSON=$(curl -fsS \
+                  --connect-timeout 8 \
+                  --max-time 12 \
+                  --resolve dns.google:443:8.8.8.8 \
+                  "https://dns.google/resolve?name=${DNS_NAME}&type=A" \
+                  || true)
+
+                RECORD=$(printf '%s' "$DNS_JSON" | \
+                  python3 /tmp/parse_dns.py 2>/dev/null || true)
+              fi
+
+              if [[ "$RECORD" == A\ * ]]; then
+                EDGE_IP="${RECORD#A }"
+                break
+              elif [[ "$RECORD" == CNAME\ * ]]; then
+                DNS_NAME="${RECORD#CNAME }"
+                echo "Following CNAME: $DNS_NAME"
+              else
+                break
+              fi
+
+            done
+
+            if [ -n "$EDGE_IP" ]; then
               break
             fi
 
-            sleep 2
+            echo "DNS attempt $attempt/20: no IPv4 result."
+            sleep 3
           done
 
-          if [ "$DNS_OK" -ne 1 ]; then
-            echo "Public DNS did not become available."
+          if [ -z "$EDGE_IP" ]; then
+            echo "Public DNS resolution failed."
+            echo ""
+            echo "Hostname: $MCP_DOMAIN"
+            echo "Local DNS result:"
+            getent ahosts "$MCP_DOMAIN" || true
+            echo ""
+            echo "Cloudflare log:"
             cat "$LOG"
             exit 1
           fi
 
-          echo "Public DNS is ready."
+          echo "Public DNS: PASS"
+          echo "Cloudflare edge IP: $EDGE_IP"
 
-          # Verify actual MCP initialize request.
+          # Prepare MCP initialize request
           cat > /tmp/mcp_initialize.json <<'JSON'
           {
             "jsonrpc": "2.0",
@@ -606,27 +676,57 @@ jobs:
           }
           JSON
 
-          echo "Testing public MCP initialize request..."
+          # Test local MCP
+          echo "Testing local MCP..."
+
+          LOCAL_STATUS=$(curl -sS \
+            -o /tmp/mcp-local-response.txt \
+            -w "%{http_code}" \
+            --max-time 20 \
+            -X POST "http://127.0.0.1:8000/mcp" \
+            -H "Content-Type: application/json" \
+            -H "Accept: application/json, text/event-stream" \
+            -d @/tmp/mcp_initialize.json || true)
+
+          if [ "$LOCAL_STATUS" != "200" ] || \
+             ! grep -Eq '"serverInfo"|"protocolVersion"' \
+             /tmp/mcp-local-response.txt; then
+
+            echo "Local MCP initialize failed."
+            echo "HTTP: $LOCAL_STATUS"
+            cat /tmp/mcp-local-response.txt || true
+            echo ""
+            cat logs/mcp.log
+            exit 1
+          fi
+
+          echo "Local MCP initialize: PASS"
+
+          # Test public MCP through the resolved Cloudflare edge.
+          # --resolve bypasses the runner's local DNS resolver.
+          echo "Testing public MCP endpoint..."
 
           VERIFIED=0
+          HTTP_STATUS="000"
 
-          for i in $(seq 1 60); do
+          for i in $(seq 1 15); do
 
             HTTP_STATUS=$(curl -sS \
-              -o /tmp/mcp_response.txt \
+              --resolve "${MCP_DOMAIN}:443:${EDGE_IP}" \
+              -o /tmp/mcp-public-response.txt \
               -w "%{http_code}" \
               --connect-timeout 10 \
-              --max-time 25 \
+              --max-time 30 \
               -X POST "$MCP_URL" \
               -H "Content-Type: application/json" \
               -H "Accept: application/json, text/event-stream" \
               -d @/tmp/mcp_initialize.json || true)
 
-            echo "Attempt $i: HTTP $HTTP_STATUS"
+            echo "Public attempt $i: HTTP $HTTP_STATUS"
 
             if [ "$HTTP_STATUS" = "200" ] && \
               grep -Eq '"serverInfo"|"protocolVersion"' \
-              /tmp/mcp_response.txt; then
+              /tmp/mcp-public-response.txt; then
 
               VERIFIED=1
               break
@@ -636,61 +736,61 @@ jobs:
           done
 
           if [ "$VERIFIED" -ne 1 ]; then
-            echo "Public MCP initialize verification failed."
-            echo "Last HTTP status: $HTTP_STATUS"
+            echo "Public MCP verification failed."
+            echo "HTTP status: $HTTP_STATUS"
             echo "Response:"
-            cat /tmp/mcp_response.txt || true
+            cat /tmp/mcp-public-response.txt || true
             echo ""
-            echo "Cloudflare log:"
+            echo "Cloudflared log:"
             cat "$LOG"
             exit 1
           fi
 
+          # Save only after successful verification
           echo "$MCP_URL" > "$GITHUB_WORKSPACE/MCP_URL.txt"
 
           echo "MCP_PUBLIC_URL=$MCP_URL" >> "$GITHUB_ENV"
 
           {
-            echo "## Linux MCP Server"
+            echo "## MCP Server"
             echo ""
-            echo "**Verified MCP endpoint:** $MCP_URL"
+            echo "**Verified MCP URL:** $MCP_URL"
             echo ""
-            echo "Transport: Streamable HTTP"
-            echo "Port: 8000"
-            echo "Path: /mcp"
-            echo ""
-            echo "Public initialize request: SUCCESS"
+            echo "- Cloudflare registration: PASS"
+            echo "- Public DNS: PASS"
+            echo "- Local MCP initialize: PASS"
+            echo "- Public MCP initialize: PASS"
+            echo "- HTTP status: $HTTP_STATUS"
           } >> "$GITHUB_STEP_SUMMARY"
 
           echo ""
-          echo "=========================================="
-          echo "       PUBLIC MCP VERIFIED"
-          echo "=========================================="
-          echo "MCP URL: $MCP_URL"
-          echo "Initialize: SUCCESS"
-          echo "=========================================="
+          echo "======================================"
+          echo "       MCP PUBLIC URL VERIFIED"
+          echo "======================================"
+          echo "$MCP_URL"
+          echo "HTTP STATUS: $HTTP_STATUS"
+          echo "ALL CHECKS PASSED"
+          echo "======================================"
 
-      # 10. Print final MCP link
+      # 10. Print final MCP address
       - name: Print final MCP connection
         shell: bash
         run: |
           set -euo pipefail
 
           echo ""
-          echo "########################################"
-          echo "#          FINAL MCP CONNECTION       #"
-          echo "########################################"
+          echo "======================================"
+          echo "FINAL MCP CONNECTION"
+          echo "======================================"
 
           cat "$GITHUB_WORKSPACE/MCP_URL.txt"
 
-          echo "########################################"
-          echo ""
-          echo "MCP port: 8000"
-          echo "MCP path: /mcp"
-          echo "MCP verification: SUCCESS"
-          echo ""
-          echo "Debug terminal uses a separate tunnel."
+          echo "Port: 8000"
+          echo "Path: /mcp"
+          echo "Tools: 14"
+          echo "Status: VERIFIED"
+          echo "======================================"
 
-      # 11. Debug terminal MUST be last
+      # 11. Debug terminal MUST remain last
       - name: Start Debug Terminal
         uses: forgotenmywin/action-debug@main

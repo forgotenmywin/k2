@@ -79,9 +79,45 @@ jobs:
             exit 1
           fi
 
-          echo "MCP server is ready."
+          echo "MCP TCP port ready."
 
-      - name: Start Cloudflare Quick Tunnel
+      - name: Test Local MCP
+        run: |
+          set -e
+
+          BODY='{
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+              "protocolVersion": "2025-03-26",
+              "capabilities": {},
+              "clientInfo": {
+                "name": "local-test",
+                "version": "1.0"
+              }
+            }
+          }'
+
+          CODE=$(curl -sS \
+            --max-time 20 \
+            -o /tmp/local-mcp.txt \
+            -w "%{http_code}" \
+            -X POST http://127.0.0.1:8000/mcp \
+            -H "Content-Type: application/json" \
+            -H "Accept: application/json, text/event-stream" \
+            -d "$BODY" || true)
+
+          echo "Local MCP HTTP: $CODE"
+          cat /tmp/local-mcp.txt || true
+
+          if [ "$CODE" != "200" ]; then
+            echo "Local MCP protocol test failed."
+            cat mcp.log
+            exit 1
+          fi
+
+      - name: Start Cloudflare Tunnel
         run: |
           set -e
 
@@ -121,28 +157,94 @@ jobs:
           fi
 
           echo "MCP_URL=$URL/mcp" >> "$GITHUB_ENV"
-          echo "Tunnel URL: $URL"
 
-      - name: Verify Tunnel Connection
+          echo "================================"
+          echo "TUNNEL URL: $URL"
+          echo "MCP URL: $URL/mcp"
+          echo "================================"
+
+      - name: Wait For Tunnel Registration
         run: |
           set -e
 
-          echo "Checking cloudflared process..."
+          REGISTERED=0
 
-          kill -0 "$(cat cloudflared.pid)"
+          for i in $(seq 1 45); do
+            if grep -q "Registered tunnel connection" cloudflared.log; then
+              REGISTERED=1
+              break
+            fi
 
-          echo "Checking tunnel registration logs..."
+            if ! kill -0 "$(cat cloudflared.pid)" 2>/dev/null; then
+              cat cloudflared.log
+              exit 1
+            fi
 
-          if grep -qiE \
-            'Registered tunnel connection|Connection.*registered' \
-            cloudflared.log; then
-            echo "Tunnel connection registration detected."
-          else
-            echo "Registration not yet visible. Continuing checks."
+            sleep 2
+          done
+
+          if [ "$REGISTERED" -ne 1 ]; then
+            echo "Tunnel connection not registered"
+            cat cloudflared.log
+            exit 1
           fi
 
-          echo "Cloudflared log:"
-          tail -n 80 cloudflared.log || true
+          echo "Cloudflare tunnel registered successfully."
+
+      - name: Diagnose Public Tunnel
+        run: |
+          set +e
+
+          HOST="${MCP_URL#https://}"
+          HOST="${HOST%/mcp}"
+
+          echo "========== MCP URL =========="
+          echo "$MCP_URL"
+
+          echo "========== CLOUDFLARE DNS =========="
+
+          for TYPE in A AAAA CNAME; do
+            echo "Testing $TYPE"
+
+            curl -sS --max-time 15 \
+              -H "accept: application/dns-json" \
+              "https://cloudflare-dns.com/dns-query?name=${HOST}&type=${TYPE}"
+
+            echo
+          done
+
+          echo "========== GOOGLE DNS =========="
+
+          curl -sS --max-time 15 \
+            "https://dns.google/resolve?name=${HOST}&type=A"
+
+          echo
+
+          echo "========== SYSTEM DNS =========="
+
+          getent ahosts "$HOST" || true
+
+          echo "========== LOCAL MCP HTTP =========="
+
+          curl -i --max-time 10 \
+            http://127.0.0.1:8000/mcp
+
+          echo
+
+          echo "========== PUBLIC MCP HTTP =========="
+
+          curl -i --max-time 20 \
+            "$MCP_URL"
+
+          echo
+
+          echo "========== CLOUDFLARED LOG =========="
+
+          cat cloudflared.log
+
+          echo "========== MCP LOG =========="
+
+          cat mcp.log
 
       - name: Verify Public DNS
         run: |
@@ -151,38 +253,29 @@ jobs:
           HOST="${MCP_URL#https://}"
           HOST="${HOST%/mcp}"
 
-          echo "Hostname: $HOST"
-
           DNS_OK=0
 
           for i in $(seq 1 24); do
             echo "DNS attempt $i/24"
 
-            for TYPE in CNAME A AAAA; do
-              echo "Checking record: $TYPE"
-
-              CF=$(curl -fsS --max-time 10 \
-                -H "accept: application/dns-json" \
+            for TYPE in A AAAA CNAME; do
+              for SERVER in \
                 "https://cloudflare-dns.com/dns-query?name=${HOST}&type=${TYPE}" \
-                || true)
+                "https://dns.google/resolve?name=${HOST}&type=${TYPE}"
+              do
+                RESPONSE=$(curl -fsS --max-time 10 \
+                  -H "accept: application/dns-json" \
+                  "$SERVER" || true)
 
-              GOOGLE=$(curl -fsS --max-time 10 \
-                "https://dns.google/resolve?name=${HOST}&type=${TYPE}" \
-                || true)
-
-              for RESPONSE in "$CF" "$GOOGLE"; do
                 if python -c '
           import json,sys
           try:
               d=json.load(sys.stdin)
-              sys.exit(
-                  0 if d.get("Status")==0 and d.get("Answer")
-                  else 1
-              )
+              sys.exit(0 if d.get("Status")==0 and d.get("Answer") else 1)
           except Exception:
               sys.exit(1)
           ' <<< "$RESPONSE"; then
-                  echo "DNS resolved: $TYPE"
+                  echo "DNS resolved successfully."
                   echo "$RESPONSE"
                   DNS_OK=1
                   break 3
@@ -194,23 +287,18 @@ jobs:
           done
 
           if [ "$DNS_OK" -ne 1 ]; then
-            echo "PUBLIC DNS FAILED"
-            echo "========== CLOUDFLARED LOG =========="
-            cat cloudflared.log || true
-            echo "========== MCP LOG =========="
-            cat mcp.log || true
+            echo "DNS FAILED"
+            cat cloudflared.log
             exit 1
           fi
 
-          echo "Public DNS successful."
-
-      - name: Verify MCP Protocol
+      - name: Verify Public MCP Protocol
         run: |
           set -e
 
           BODY='{
             "jsonrpc": "2.0",
-            "id": 1,
+            "id": 2,
             "method": "initialize",
             "params": {
               "protocolVersion": "2025-03-26",
@@ -227,15 +315,14 @@ jobs:
           for i in $(seq 1 15); do
             CODE=$(curl -sS \
               --max-time 20 \
-              -D /tmp/mcp-headers.txt \
-              -o /tmp/mcp-body.txt \
+              -o /tmp/public-mcp.txt \
               -w "%{http_code}" \
               -X POST "$MCP_URL" \
               -H "Content-Type: application/json" \
               -H "Accept: application/json, text/event-stream" \
               -d "$BODY" || true)
 
-            echo "HTTP status: $CODE"
+            echo "Public HTTP status: $CODE"
 
             if [ "$CODE" = "200" ]; then
               SUCCESS=1
@@ -246,16 +333,15 @@ jobs:
           done
 
           if [ "$SUCCESS" -ne 1 ]; then
-            echo "MCP protocol test failed."
-            cat /tmp/mcp-headers.txt 2>/dev/null || true
-            cat /tmp/mcp-body.txt 2>/dev/null || true
-            echo "========== MCP LOG =========="
-            cat mcp.log || true
+            echo "Public MCP test failed."
+            cat /tmp/public-mcp.txt 2>/dev/null || true
+            cat cloudflared.log
+            cat mcp.log
             exit 1
           fi
 
-          echo "MCP initialize response:"
-          cat /tmp/mcp-body.txt
+          echo "========== PUBLIC MCP RESPONSE =========="
+          cat /tmp/public-mcp.txt
 
           echo ""
           echo "================================"
@@ -265,7 +351,7 @@ jobs:
 
       - name: Keep MCP Alive
         run: |
-          echo "MCP is running."
+          echo "Linux MCP is running."
 
           while true; do
             if ! kill -0 "$(cat mcp.pid)" 2>/dev/null; then
@@ -295,5 +381,5 @@ jobs:
           echo "========== PROCESSES =========="
           ps aux | grep -E 'cloudflared|linux_mcp' || true
 
-          echo "========== DNS =========="
+          echo "========== SYSTEM DNS =========="
           cat /etc/resolv.conf || true

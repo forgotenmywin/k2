@@ -51,19 +51,21 @@ jobs:
 
           echo $! > mcp.pid
 
-          echo "Waiting for MCP..."
+          echo "Waiting for MCP TCP port..."
 
           READY=0
 
-          for i in $(seq 1 40); do
-            if curl -sS --max-time 2 \
-              http://127.0.0.1:8000/mcp \
-              -o /dev/null; then
-              READY=1
-              break
+          for i in $(seq 1 60); do
+            if ! kill -0 "$(cat mcp.pid)" 2>/dev/null; then
+              echo "MCP process crashed"
+              cat mcp.log
+              exit 1
             fi
 
-            if ! kill -0 "$(cat mcp.pid)" 2>/dev/null; then
+            if python -c \
+              "import socket; s=socket.create_connection(('127.0.0.1',8000),timeout=2); s.close()" \
+              2>/dev/null; then
+              READY=1
               break
             fi
 
@@ -71,12 +73,12 @@ jobs:
           done
 
           if [ "$READY" -ne 1 ]; then
-            echo "MCP failed to start."
+            echo "MCP did not start"
             cat mcp.log
             exit 1
           fi
 
-          echo "MCP server is listening."
+          echo "MCP TCP port is ready."
 
       - name: Start Cloudflare Tunnel
         run: |
@@ -96,7 +98,8 @@ jobs:
           URL=""
 
           for i in $(seq 1 90); do
-            URL=$(grep -oE 'https://[-a-zA-Z0-9]+\.trycloudflare\.com' \
+            URL=$(grep -oE \
+              'https://[-a-zA-Z0-9]+\.trycloudflare\.com' \
               cloudflared.log | head -n 1 || true)
 
             if [ -n "$URL" ]; then
@@ -104,7 +107,7 @@ jobs:
             fi
 
             if ! kill -0 "$(cat cloudflared.pid)" 2>/dev/null; then
-              echo "Cloudflared stopped."
+              echo "Cloudflared process stopped"
               cat cloudflared.log
               exit 1
             fi
@@ -113,14 +116,14 @@ jobs:
           done
 
           if [ -z "$URL" ]; then
-            echo "Cloudflare hostname was not created."
+            echo "Cloudflare hostname was not created"
             cat cloudflared.log
             exit 1
           fi
 
           echo "MCP_URL=$URL/mcp" >> "$GITHUB_ENV"
 
-          echo "Cloudflare hostname: $URL"
+          echo "Tunnel hostname: $URL"
 
       - name: Verify DNS
         run: |
@@ -136,7 +139,7 @@ jobs:
           for i in $(seq 1 60); do
             if getent ahosts "$HOST" >/dev/null 2>&1; then
               DNS_OK=1
-              echo "DNS resolution successful."
+              echo "DNS resolution successful"
               break
             fi
 
@@ -145,40 +148,62 @@ jobs:
           done
 
           if [ "$DNS_OK" -ne 1 ]; then
-            echo "DNS resolution failed."
+            echo "DNS resolution failed"
             exit 1
           fi
 
-      - name: Verify MCP HTTP Endpoint
+      - name: Verify MCP Protocol
         run: |
           set -e
 
-          echo "Testing $MCP_URL"
+          echo "Testing MCP initialize request..."
+
+          BODY='{
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+              "protocolVersion": "2025-03-26",
+              "capabilities": {},
+              "clientInfo": {
+                "name": "github-actions-test",
+                "version": "1.0.0"
+              }
+            }
+          }'
 
           SUCCESS=0
 
-          for i in $(seq 1 30); do
+          for i in $(seq 1 20); do
             CODE=$(curl -sS \
-              --max-time 15 \
-              -o /tmp/mcp-response.txt \
+              --max-time 20 \
+              -D /tmp/mcp-headers.txt \
+              -o /tmp/mcp-body.txt \
               -w "%{http_code}" \
-              "$MCP_URL" || true)
+              -X POST "$MCP_URL" \
+              -H "Content-Type: application/json" \
+              -H "Accept: application/json, text/event-stream" \
+              -d "$BODY" || true)
 
             echo "HTTP status: $CODE"
 
-            if [[ "$CODE" =~ ^[1-4][0-9][0-9]$ ]]; then
+            if [ "$CODE" = "200" ]; then
               SUCCESS=1
               break
             fi
 
-            sleep 3
+            sleep 5
           done
 
           if [ "$SUCCESS" -ne 1 ]; then
-            echo "MCP public endpoint is unavailable."
-            cat /tmp/mcp-response.txt 2>/dev/null || true
+            echo "MCP initialize request failed"
+            cat /tmp/mcp-headers.txt 2>/dev/null || true
+            cat /tmp/mcp-body.txt 2>/dev/null || true
             exit 1
           fi
+
+          echo "MCP initialize response:"
+          cat /tmp/mcp-body.txt
 
           echo ""
           echo "======================================"
@@ -189,16 +214,17 @@ jobs:
 
       - name: Keep MCP Alive
         run: |
-          while true; do
+          echo "MCP is running."
 
+          while true; do
             if ! kill -0 "$(cat mcp.pid)" 2>/dev/null; then
-              echo "MCP process stopped."
+              echo "MCP process stopped"
               cat mcp.log
               exit 1
             fi
 
             if ! kill -0 "$(cat cloudflared.pid)" 2>/dev/null; then
-              echo "Cloudflare process stopped."
+              echo "Cloudflare process stopped"
               cat cloudflared.log
               exit 1
             fi
@@ -206,13 +232,13 @@ jobs:
             sleep 20
           done
 
-      - name: Print Diagnostics
+      - name: Diagnostics
         if: always()
         run: |
           echo "========== MCP LOG =========="
           cat mcp.log 2>/dev/null || true
 
-          echo "========== CLOUDFLARE LOG =========="
+          echo "========== CLOUDFLARED LOG =========="
           cat cloudflared.log 2>/dev/null || true
 
           echo "========== DNS CONFIG =========="

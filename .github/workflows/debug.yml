@@ -1,5 +1,5 @@
 
-name: Linux MCP + Google Drive RAR5
+name: Linux MCP Server + Google Drive RAR5
 
 on:
   workflow_dispatch:
@@ -13,43 +13,51 @@ jobs:
     timeout-minutes: 360
 
     steps:
+
+      # 1. Prepare Linux
       - name: Prepare Linux
         shell: bash
         run: |
           set -e
+
           sudo apt-get update -y
           sudo apt-get install -y \
-            curl wget file procps python3 python3-venv \
-            python3-pip xz-utils tar ca-certificates
+            curl wget file procps \
+            xz-utils tar ca-certificates
 
           mkdir -p "$GITHUB_WORKSPACE/downloads"
           mkdir -p "$GITHUB_WORKSPACE/extracted"
-          mkdir -p "$GITHUB_WORKSPACE/logs"
           mkdir -p "$GITHUB_WORKSPACE/tools"
+          mkdir -p "$GITHUB_WORKSPACE/logs"
 
-          echo "Workspace ready"
+          echo "Linux environment ready."
           df -h
 
+      # 2. Download Google Drive archive
       - name: Download Google Drive archive
         shell: bash
         run: |
           set -e
 
-          DRIVE_URL="https://drive.google.com/file/d/15p2lWWx3xWx-8SthasWbFbyj284FY0Ph/view?usp=drivesdk"
+          FILE_ID="15p2lWWx3xWx-8SthasWbFbyj284FY0Ph"
           ARCHIVE="$GITHUB_WORKSPACE/downloads/archive.rar"
 
           python3 -m venv "$GITHUB_WORKSPACE/tools/download-venv"
-          "$GITHUB_WORKSPACE/tools/download-venv/bin/pip" install --upgrade pip
-          "$GITHUB_WORKSPACE/tools/download-venv/bin/pip" install gdown
 
-          echo "Downloading archive..."
+          "$GITHUB_WORKSPACE/tools/download-venv/bin/pip" install --upgrade pip
+          "$GITHUB_WORKSPACE/tools/download-venv/bin/pip" install gdown==6.5.2
+
+          echo "Starting Google Drive download..."
+
           "$GITHUB_WORKSPACE/tools/download-venv/bin/gdown" \
-            --fuzzy "$DRIVE_URL" \
-            -O "$ARCHIVE"
+            "$FILE_ID" \
+            -O "$ARCHIVE" \
+            --continue \
+            --retries 3
 
           test -s "$ARCHIVE"
 
-          echo "Downloaded file:"
+          echo "Download completed."
           ls -lh "$ARCHIVE"
           file "$ARCHIVE"
 
@@ -58,10 +66,11 @@ jobs:
           from pathlib import Path
 
           p = Path(sys.argv[1])
+
           with p.open("rb") as f:
               header = f.read(16)
 
-          print("File signature:", header.hex(" "))
+          print("Signature:", header.hex(" "))
 
           if header.startswith(bytes.fromhex("52 61 72 21 1a 07 01 00")):
               print("RAR5 archive detected.")
@@ -69,12 +78,13 @@ jobs:
               print("RAR4 archive detected.")
           else:
               raise SystemExit(
-                  "ERROR: Download is not a valid RAR archive. "
-                  "Google Drive may have returned an HTML page or an incomplete file."
+                  "ERROR: Invalid RAR archive. "
+                  "Google Drive may have returned an HTML page."
               )
           PY
 
-      - name: Install 7-Zip and extract RAR5
+      # 3. Install 7-Zip
+      - name: Install 7-Zip
         shell: bash
         run: |
           set -e
@@ -82,37 +92,46 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/tools/7zip"
 
           curl -fL \
-            "https://www.7-zip.org/a/7z2409-linux-x64.tar.xz" \
+            "https://www.7-zip.org/a/7z2501-linux-x64.tar.xz" \
             -o /tmp/7zip.tar.xz
 
           tar -xJf /tmp/7zip.tar.xz \
             -C "$GITHUB_WORKSPACE/tools/7zip"
 
-          SEVENZIP="$GITHUB_WORKSPACE/tools/7zip/7zz"
-          chmod +x "$SEVENZIP"
+          chmod +x "$GITHUB_WORKSPACE/tools/7zip/7zz"
 
-          "$SEVENZIP" i | head -n 8
+          "$GITHUB_WORKSPACE/tools/7zip/7zz" i | head -n 10
+
+      # 4. Extract RAR archive
+      - name: Extract RAR archive
+        shell: bash
+        run: |
+          set -e
 
           ARCHIVE="$GITHUB_WORKSPACE/downloads/archive.rar"
           OUT="$GITHUB_WORKSPACE/extracted"
+          SEVENZIP="$GITHUB_WORKSPACE/tools/7zip/7zz"
 
-          # Archive password
           RAR_PASSWORD="soft98.ir"
 
-          echo "Testing archive..."
+          echo "Testing archive integrity..."
+
           "$SEVENZIP" t "$ARCHIVE" "-p${RAR_PASSWORD}"
 
           echo "Extracting archive..."
+
           "$SEVENZIP" x "$ARCHIVE" \
             "-o${OUT}" \
             "-p${RAR_PASSWORD}" \
             -y
 
           echo "Extraction completed."
+
           du -sh "$OUT"
           find "$OUT" -maxdepth 2 -type d | head -n 50
 
-      - name: Install Python MCP dependencies
+      # 5. Install MCP dependencies
+      - name: Install MCP dependencies
         shell: bash
         run: |
           set -e
@@ -125,6 +144,7 @@ jobs:
             fastmcp==4.2.10 \
             psutil
 
+      # 6. Create MCP server
       - name: Create Linux MCP server
         shell: bash
         run: |
@@ -136,7 +156,6 @@ jobs:
           import os
           import sys
           import json
-          import glob
           import socket
           import platform
           import subprocess
@@ -150,6 +169,12 @@ jobs:
           EXTRACTED = BASE / "extracted"
 
           mcp = FastMCP("Linux MCP Server")
+
+          def safe_path(value):
+              p = (BASE / value).resolve()
+              if not p.is_relative_to(BASE):
+                  raise ValueError("Path outside workspace is not allowed")
+              return p
 
           def run_command(command, timeout=60):
               try:
@@ -169,15 +194,9 @@ jobs:
               except Exception as e:
                   return {"error": str(e)}
 
-          def safe_path(value):
-              p = (BASE / value).resolve()
-              if not p.is_relative_to(BASE):
-                  raise ValueError("Path outside workspace is not allowed")
-              return p
-
           @mcp.tool
           def terminal(command: str) -> str:
-              """Execute a Linux shell command in the workspace."""
+              """Execute a Linux shell command."""
               return json.dumps(run_command(command, 120), ensure_ascii=False)
 
           @mcp.tool
@@ -186,7 +205,6 @@ jobs:
               return json.dumps({
                   "system": platform.system(),
                   "release": platform.release(),
-                  "version": platform.version(),
                   "machine": platform.machine(),
                   "python": sys.version,
                   "cpu_count": os.cpu_count(),
@@ -198,9 +216,10 @@ jobs:
           def list_processes() -> str:
               """List running processes."""
               data = []
-              for p in psutil.process_iter(
-                  ["pid", "name", "username", "status", "cpu_percent", "memory_percent"]
-              ):
+              for p in psutil.process_iter([
+                  "pid", "name", "username",
+                  "status", "cpu_percent", "memory_percent"
+              ]):
                   try:
                       data.append(p.info)
                   except Exception:
@@ -209,7 +228,7 @@ jobs:
 
           @mcp.tool
           def process_control(pid: int, action: str) -> str:
-              """Terminate or kill a process by PID."""
+              """Terminate or kill a process."""
               try:
                   p = psutil.Process(pid)
                   if action == "terminate":
@@ -217,14 +236,14 @@ jobs:
                   elif action == "kill":
                       p.kill()
                   else:
-                      return "Action must be terminate or kill"
+                      return "Use terminate or kill"
                   return f"Signal sent to PID {pid}"
               except Exception as e:
                   return str(e)
 
           @mcp.tool
           def list_files(path: str = ".") -> str:
-              """List files and folders inside the workspace."""
+              """List workspace files."""
               try:
                   p = safe_path(path)
                   if not p.exists():
@@ -244,16 +263,15 @@ jobs:
 
           @mcp.tool
           def read_file(path: str) -> str:
-              """Read a text file inside the workspace."""
+              """Read a text file."""
               try:
-                  p = safe_path(path)
-                  return p.read_text(errors="replace")[:50000]
+                  return safe_path(path).read_text(errors="replace")[:50000]
               except Exception as e:
                   return str(e)
 
           @mcp.tool
           def write_file(path: str, content: str) -> str:
-              """Write a text file inside the workspace."""
+              """Write a text file."""
               try:
                   p = safe_path(path)
                   p.parent.mkdir(parents=True, exist_ok=True)
@@ -264,33 +282,30 @@ jobs:
 
           @mcp.tool
           def find_files(root: str, pattern: str) -> str:
-              """Find files matching a glob pattern inside the workspace."""
+              """Find files by glob pattern."""
               try:
                   p = safe_path(root)
-                  results = [
-                      str(x) for x in p.rglob(pattern)
-                  ][:1000]
-                  return json.dumps(results, ensure_ascii=False)
+                  return json.dumps(
+                      [str(x) for x in p.rglob(pattern)][:1000],
+                      ensure_ascii=False
+                  )
               except Exception as e:
                   return str(e)
 
           @mcp.tool
           def network_info() -> str:
-              """Get network interface and IP information."""
+              """Get network interface information."""
               return json.dumps({
                   "hostname": socket.gethostname(),
                   "addresses": {
-                      name: [
-                          addr.address
-                          for addr in addresses
-                      ]
+                      name: [a.address for a in addresses]
                       for name, addresses in psutil.net_if_addrs().items()
                   }
               }, ensure_ascii=False)
 
           @mcp.tool
           def gpu_info() -> str:
-              """Get NVIDIA GPU information if available."""
+              """Get NVIDIA GPU information."""
               return json.dumps({
                   "nvidia_smi": run_command("nvidia-smi", 20),
                   "devices": run_command("ls -l /dev/nvidia* 2>/dev/null", 10)
@@ -303,7 +318,7 @@ jobs:
 
           @mcp.tool
           def python_execute(code: str) -> str:
-              """Execute Python code in the workspace."""
+              """Execute Python code."""
               try:
                   result = subprocess.run(
                       [sys.executable, "-c", code],
@@ -324,10 +339,7 @@ jobs:
           def downloads_directory() -> str:
               """List downloaded files."""
               return json.dumps([
-                  {
-                      "name": p.name,
-                      "size": p.stat().st_size
-                  }
+                  {"name": p.name, "size": p.stat().st_size}
                   for p in DOWNLOADS.iterdir()
                   if p.is_file()
               ], ensure_ascii=False)
@@ -337,8 +349,10 @@ jobs:
               """Inspect the downloaded archive."""
               archive = DOWNLOADS / "archive.rar"
               sevenzip = BASE / "tools" / "7zip" / "7zz"
+
               if not archive.exists():
                   return "Archive not found"
+
               return run_command(
                   f'"{sevenzip}" l "{archive}"',
                   120
@@ -353,13 +367,16 @@ jobs:
               )
           PY
 
-          echo "MCP server source created."
           python3 -m py_compile mcp_server.py
 
-      - name: Start and test MCP server
+          echo "MCP server source created."
+
+      # 7. Start MCP
+      - name: Start MCP server
         shell: bash
         run: |
           set -e
+
           cd "$GITHUB_WORKSPACE"
 
           MCP_PY="$GITHUB_WORKSPACE/tools/mcp-venv/bin/python"
@@ -370,24 +387,22 @@ jobs:
 
           echo $! > "$GITHUB_WORKSPACE/mcp.pid"
 
-          echo "Waiting for MCP server..."
-
           READY=0
-          for i in $(seq 1 45); do
-            if python3 - <<'PY'
+
+          for i in $(seq 1 60); do
+            if python3 -c '
           import socket
           s = socket.socket()
           s.settimeout(2)
           try:
               s.connect(("127.0.0.1", 8000))
-              print("MCP TCP port is ready")
+              print("MCP port is ready")
               raise SystemExit(0)
           except Exception:
               raise SystemExit(1)
           finally:
               s.close()
-          PY
-            then
+          '; then
               READY=1
               break
             fi
@@ -395,13 +410,14 @@ jobs:
           done
 
           if [ "$READY" -ne 1 ]; then
-            echo "MCP failed to start:"
+            echo "MCP startup failed:"
             cat logs/mcp.log
             exit 1
           fi
 
-          echo "MCP server is running on port 8000."
+          echo "MCP server is running."
 
+      # 8. Install Cloudflare
       - name: Install Cloudflare Tunnel
         shell: bash
         run: |
@@ -415,30 +431,31 @@ jobs:
 
           cloudflared --version
 
-      - name: Create MCP public tunnel and verify
+      # 9. Start MCP public tunnel
+      - name: Start MCP Cloudflare Tunnel
         shell: bash
         run: |
           set -e
+
           cd "$GITHUB_WORKSPACE"
 
           nohup cloudflared tunnel \
             --no-autoupdate \
-            --protocol http2 \
             --url http://127.0.0.1:8000 \
-            --logfile "$GITHUB_WORKSPACE/logs/cloudflared-mcp.log" \
-            > /dev/null 2>&1 \
+            > "$GITHUB_WORKSPACE/logs/cloudflared-mcp.log" 2>&1 \
             < /dev/null &
 
           echo $! > "$GITHUB_WORKSPACE/cloudflared-mcp.pid"
 
-          echo "Waiting for MCP Cloudflare tunnel..."
-
           MCP_HOST=""
 
-          for i in $(seq 1 60); do
+          echo "Waiting for Cloudflare URL..."
+
+          for i in $(seq 1 90); do
             MCP_HOST=$(grep -Eo \
               'https://[a-zA-Z0-9.-]+\.trycloudflare\.com' \
-              logs/cloudflared-mcp.log | head -n 1 || true)
+              "$GITHUB_WORKSPACE/logs/cloudflared-mcp.log" \
+              | head -n 1 || true)
 
             if [ -n "$MCP_HOST" ]; then
               break
@@ -455,23 +472,27 @@ jobs:
 
           MCP_URL="${MCP_HOST}/mcp"
 
+          echo "$MCP_URL" > "$GITHUB_WORKSPACE/MCP_URL.txt"
           echo "MCP_PUBLIC_URL=$MCP_URL" >> "$GITHUB_ENV"
 
+          {
+            echo "## Linux MCP Server"
+            echo ""
+            echo "**MCP endpoint:** $MCP_URL"
+            echo ""
+            echo "Transport: HTTP"
+            echo "Port: 8000"
+            echo "Path: /mcp"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo ""
           echo "======================================"
-          echo "       MCP SERVER IS READY"
+          echo "         MCP SERVER IS READY"
           echo "======================================"
           echo "MCP URL: $MCP_URL"
-          echo "Transport: HTTP Streamable"
-          echo "Local port: 8000"
           echo "======================================"
 
-          echo "## Linux MCP Server" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "**MCP endpoint:** $MCP_URL" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "Transport: HTTP Streamable" >> "$GITHUB_STEP_SUMMARY"
-
-          echo "Checking public tunnel..."
+          echo "Checking public endpoint..."
 
           for i in $(seq 1 15); do
             STATUS=$(curl -sS -o /dev/null \
@@ -479,36 +500,32 @@ jobs:
               --max-time 15 \
               "$MCP_URL" || true)
 
-            if [ "$STATUS" != "000" ] && [ "$STATUS" != "502" ] && [ "$STATUS" != "503" ]; then
-              echo "Public endpoint responds with HTTP $STATUS"
+            if [ "$STATUS" != "000" ] && \
+               [ "$STATUS" != "502" ] && \
+               [ "$STATUS" != "503" ]; then
+              echo "Public endpoint responded: HTTP $STATUS"
               break
             fi
 
             sleep 3
           done
 
-          echo "MCP endpoint published."
+          echo "MCP tunnel created."
 
-      - name: Print final MCP connection details
+      # 10. Final connection details
+      - name: Print final MCP link
         shell: bash
         run: |
           echo ""
-          echo "======================================"
-          echo "FINAL MCP CONNECTION"
-          echo "$MCP_PUBLIC_URL"
-          echo "======================================"
+          echo "########################################"
+          echo "#          FINAL MCP CONNECTION       #"
+          echo "########################################"
+          cat "$GITHUB_WORKSPACE/MCP_URL.txt"
+          echo "########################################"
           echo ""
-          echo "Ignore the separate ttyd terminal URL."
+          echo "The MCP tunnel is on port 8000."
+          echo "The debug terminal tunnel is separate."
 
-      # This action is intentionally LAST.
-      # Its terminal tunnel is not the MCP tunnel.
+      # 11. Debug terminal MUST be last
       - name: Start Debug Terminal
         uses: forgotenmywin/action-debug@main
-
-      - name: Keep runner alive
-        shell: bash
-        run: |
-          echo "MCP tunnel remains active."
-          while true; do
-            sleep 60
-          done

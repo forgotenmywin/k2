@@ -26,16 +26,18 @@ jobs:
           echo "Download completed"
           ls -lh "$GITHUB_WORKSPACE/downloads"
 
-      # 2. Install dependencies
+      # 2. Install MCP dependencies
       - name: Install Linux MCP Dependencies
         run: |
-          python -m pip install -q mcp
+          python -m pip install --user "mcp<2"
 
           curl -fL \
             https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
             -o /tmp/cloudflared
 
           sudo install /tmp/cloudflared /usr/local/bin/cloudflared
+
+          python -c "from mcp.server.fastmcp import FastMCP; print('FastMCP OK')"
 
       # 3. Create MCP server
       - name: Create Linux MCP
@@ -118,7 +120,7 @@ jobs:
               mcp.run(transport="streamable-http")
           PY
 
-      # 4. Start MCP
+      # 4. Start MCP before Debug Terminal
       - name: Start Linux MCP Server
         run: |
           cd "$GITHUB_WORKSPACE"
@@ -186,7 +188,7 @@ jobs:
             echo "$URL/mcp"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # 5. Start Debug Terminal
+      # 5. Start original Debug Terminal
       - name: Start Debug Terminal
         uses: forgotenmywin/action-debug@main
 
